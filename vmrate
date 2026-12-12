@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# vmrate [seconds]: per-second /proc/vmstat rates relevant to THP/reclaim
+d=${1:-60}
+k='pgscan_kswapd|pgsteal_anon|pgsteal_kswapd|thp_fault_alloc|thp_fault_fallback|compact_stall|compact_fail|pswpout|pswpin|workingset_refault_anon'
+a=$(grep -E "^($k) " /proc/vmstat); sleep "$d"; b=$(grep -E "^($k) " /proc/vmstat)
+join <(echo "$a") <(echo "$b") | awk -v d="$d" '{printf "%-24s %8.1f/s\n",$1,($3-$2)/d}'
+echo "load $(cut -d' ' -f1-3 /proc/loadavg)"

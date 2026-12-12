@@ -1,0 +1,19 @@
+[Unit]
+Description=cmtymeet nightly lock refresh: move the owned git pins of every committed Cargo.lock to newest main in one round, verify, one push
+# Install (after the first manual run; NOT enabled by default):
+#   ln -s %h/.local/share/crst/cmty-lock-refresh.service ~/.config/systemd/user/
+#   ln -s %h/.local/share/crst/cmty-lock-refresh.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   first run, with the 410 payload: echo <payload dir> > $CRST_SCRATCH/lockrefresh/WITH; systemctl --user start cmty-lock-refresh.service
+#   then: systemctl --user enable --now cmty-lock-refresh.timer
+
+[Service]
+EnvironmentFile=-%h/.config/crst/settings
+Type=oneshot
+Slice=cmty-lanes.slice
+# background work: idle weight; the tool's own load guard waits before every cargo check
+CPUWeight=25
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=8h
+ExecStart=%h/.local/share/crst/cmty-lock-refresh.sh

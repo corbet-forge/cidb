@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+CRST_ROOT=${CRST_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)}; CRST_SCRATCH=${CRST_SCRATCH:-$HOME/.local/state/crst}; export CRST_ROOT CRST_SCRATCH
+# RUSTC_WRAPPER for every cmtymeet lane (wsone2). sccache 0.18 keys a Rust compile on
+#  (a) the working directory of the compile, and
+#  (b) every env var the crate reads at compile time (rustc dep-info "env-dep:"), e.g. OUT_DIR for crates with a
+#      build script, whose value is a path inside the lane's own target directory,
+# and then on the CONTENT of every dependency rlib/rmeta, which embeds that OUT_DIR path. So with per-lane target
+# directories every build-script crate missed, and so did everything above it (about 36 % of all compiles missed
+# in a second lane with an identical workspace).
+# Fix, two parts that make the keys lane-independent:
+#  1. a crate whose source path is ABSOLUTE (registry crates, our crates built as path dependencies at the shared
+#     root) does not depend on the cwd: compile it from one fixed directory;
+#  2. OUT_DIR is replaced by a stable directory named after the build-script unit (package + metadata hash, which is
+#     the same in every lane with the same features) that holds an immutable COPY of the lane's out directory. The
+#     generated files are identical in every lane, so any copy serves.
+# The server only ever runs as sccache.service. sccache 0.18 has no switch against client-side
+# auto-start: a client that finds the port refusing starts a server of its own, and in a cbuild run that server would live
+# (and die) inside the lane's bounded cmty-run-... scope. So check the port first (a loopback connect, about 1 ms) and let
+# sccache-up start the UNIT when nothing answers; if that fails, fail the compile with a clear message instead.
+export SCCACHE_SERVER_PORT="${SCCACHE_SERVER_PORT:-4230}"
+if ! : 2>/dev/null 9<>"/dev/tcp/127.0.0.1/$SCCACHE_SERVER_PORT"; then
+    "$(dirname "$(readlink -f "$0")")/sccache-up" || exit 1
+fi
+for a in "$@"; do
+    case "$a" in
+        /*.rs) cd "$CRST_SCRATCH/sccache-cwd" || true; break ;;
+    esac
+done
+case "${OUT_DIR:-}" in
+    */build/*/out)
+        unit=$(basename "$(dirname "$OUT_DIR")")
+        canon="$CRST_SCRATCH/sccache-out/$unit"
+        mkdir -p "$CRST_SCRATCH/sccache-out"
+        # A COPY, never a symlink into a lane: a symlink dangles when that lane's target dir is cleaned, and a
+        # concurrent lane repoints it mid-compile (seen on the bigdecimal crate, default_precision.rs).
+        # Populated atomically (tmp + rename), never modified afterwards; differing content gets its own
+        # content-addressed sibling.
+        if [ -L "$canon" ]; then rm -f "$canon"; fi
+        if [ ! -d "$canon" ]; then
+            tmp="$canon.tmp.$$"
+            rm -rf "$tmp"; cp -r "$OUT_DIR" "$tmp" && mv -T "$tmp" "$canon" 2>/dev/null || rm -rf "$tmp"
+        fi
+        if ! diff -rq "$OUT_DIR" "$canon" >/dev/null 2>&1; then
+            h=$(cd "$OUT_DIR" && find . -type f -print0 | sort -z | xargs -0 cat | sha256sum | cut -c1-16)
+            canon="$canon-$h"
+            if [ ! -d "$canon" ]; then
+                tmp="$canon.tmp.$$"
+                rm -rf "$tmp"; cp -r "$OUT_DIR" "$tmp" && mv -T "$tmp" "$canon" 2>/dev/null || rm -rf "$tmp"
+            fi
+        fi
+        export OUT_DIR="$canon"
+        ;;
+esac
+exec "$HOME/.cargo/bin/sccache" "$@"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the cmtymeet lock refresh once a night
+ConditionHost=arch
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

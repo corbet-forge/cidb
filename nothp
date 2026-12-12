@@ -1,0 +1,15 @@
+#!/usr/bin/python3 -I
+"""nothp CMD [ARGS...]: exec CMD with transparent huge pages disabled for it and all its children.
+
+prctl(PR_SET_THP_DISABLE, 1) is inherited across fork and kept across exec. The host runs THP=always; with fragmented memory
+every failed huge-page fault from a compiler wakes kswapd/kcompactd (thp_fault_fallback > alloc, 400 MB/s reclaim, swapping
+with 50 GB free). The host settings stay as they are, so every cbuild process opts out itself.
+Set CMTY_THP=1 to leave THP alone.
+"""
+import ctypes, os, sys
+
+if len(sys.argv) < 2:
+    sys.exit("usage: nothp CMD [ARGS...]")
+if not os.environ.get("CMTY_THP"):
+    ctypes.CDLL(None, use_errno=True).prctl(41, 1, 0, 0, 0)  # PR_SET_THP_DISABLE
+os.execvp(sys.argv[1], sys.argv[1:])

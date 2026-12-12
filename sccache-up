@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# sccache-up: make sure the sccache server answers, by starting its systemd UNIT, never a bare server.
+# Why: sccache 0.18 has no setting that stops a client from auto-starting a server (checked in the source: connect_or_start_server
+# in commands.rs starts one on ConnectionRefused). On a worker stopped a hung server; the next client then started a new
+# one inside that worker's bounded cmty-run-... scope, where it would die with the scope. So every entry point (build-env.sh at
+# source time, sccache-wrap before each rustc) checks the port first and calls this script when nothing answers.
+#   exit 0  a server answers on 127.0.0.1:$SCCACHE_SERVER_PORT (default 4230)
+#   exit 1  it does not and the unit could not bring it up; the message names the unit and where to look.
+# Serialised by a lock, so N waiting clients cause one start. Test knobs: CMTY_SCCACHE_UNIT (unit name), CMTY_SCCACHE_UP_WAIT
+# (wait after a restart, in half seconds, default 40).
+port="${SCCACHE_SERVER_PORT:-4230}"
+unit="${CMTY_SCCACHE_UNIT:-sccache.service}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+answers() { timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; }
+wait_up() { local i; for i in $(seq 1 "$1"); do answers && return 0; sleep 0.5; done; return 1; }
+
+bring_up() {
+    local out
+    answers && return 0
+    echo "sccache-up: nothing answers on 127.0.0.1:$port; starting $unit (never a bare server)" >&2
+    if ! out=$(systemctl --user start "$unit" 2>&1 9>&-); then
+        echo "sccache-up: systemctl start $unit failed: $out" >&2
+        return 1
+    fi
+    # `start` returns once the unit is ready, so the port answers at once; 3 s of slack.
+    wait_up 6 && return 0
+    # A oneshot-era unit can sit "active (exited)" with its server dead: start is then a no-op, restart is the repair.
+    if [ "$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null)" = active ]; then
+        echo "sccache-up: $unit is active but nothing answers; restarting it" >&2
+        if out=$(systemctl --user restart "$unit" 2>&1 9>&-); then wait_up "${CMTY_SCCACHE_UP_WAIT:-40}" && return 0; fi
+    fi
+    return 1
+}
+
+answers && exit 0
+lock="$XDG_RUNTIME_DIR/sccache-up.lock"
+if ( flock -w 120 9 || exit 1; bring_up ) 9>"$lock"; then exit 0; fi
+echo "sccache-up: failed to start the sccache server ($unit); no compile can use the cache." >&2
+echo "sccache-up: look at: systemctl --user status $unit; journalctl --user -u $unit -n 30" >&2
+exit 1

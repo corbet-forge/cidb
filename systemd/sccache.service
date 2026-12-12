@@ -1,0 +1,27 @@
+[Unit]
+Description=sccache compile cache server for cmtymeet lanes (supervised, inside the capped CPU slice, port 4230)
+# The ONLY place a sccache server may run. sccache-up (build-env.sh, sccache-wrap) starts this unit when nothing answers on
+# the port; a hung server stops the watchdog pings from sccache-serve and systemd restarts the service; a dead one is
+# restarted by Restart=always. Never start a bare server from a lane (it would die with that lane's cmty-run scope).
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-%h/.config/crst/settings
+Type=notify
+NotifyAccess=all
+Slice=cmty-lanes.slice
+Environment=SCCACHE_DIR=%h/.local/state/crst/sccache
+Environment=SCCACHE_CACHE_SIZE=1T
+Environment=SCCACHE_IDLE_TIMEOUT=0
+Environment=SCCACHE_SERVER_PORT=4230
+Environment=SCCACHE_LOG=warn
+ExecStart=%h/.local/share/crst/nothp %h/.local/share/crst/sccache-serve
+Restart=always
+RestartSec=2
+# sccache-serve pings every 30 s while the server answers a stats request; 3 minutes without a ping = hung = restart.
+WatchdogSec=180
+TimeoutStartSec=60
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

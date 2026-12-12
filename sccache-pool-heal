@@ -1,0 +1,35 @@
+#!/usr/bin/python3 -I
+"""sccache-pool-heal PID [LOW [FILL]]: keep the sccache server's OWN jobserver pool from running dry.
+
+sccache 0.18 draws one token from a private jobserver (a pipe it creates at start; 32 tokens) for every compile it runs. Tokens
+are lost whenever a client or a rustc child dies mid-compile (scope kills, 678 failed compiles), and nothing refills the pipe:
+ the pool was at 0 after two days, the server ran ONE compile at a time and 118 clients waited minutes
+while the CPUs were free. This tops the pipe up through the server's own write end when fewer than LOW tokens are queued.
+Overfilling only lets more compiles run at once (the cmty-lanes.slice CPU cap and cmty-jobserverd bound the real load).
+Exit 0 always; prints the number of tokens written when it wrote any.
+"""
+import fcntl, glob, os, struct, sys, termios
+
+pid = int(sys.argv[1]); low = int(sys.argv[2]) if len(sys.argv) > 2 else 8; fill = int(sys.argv[3]) if len(sys.argv) > 3 else 64
+ends = {}
+for f in glob.glob(f"/proc/{pid}/fd/*"):
+    try:
+        if not os.readlink(f).startswith("pipe:"):
+            continue
+        acc = int(open(f"/proc/{pid}/fdinfo/{os.path.basename(f)}").read().split("flags:")[1].split()[0], 8) & 3
+        ends.setdefault(os.readlink(f), {})[acc] = f
+    except (OSError, IndexError, ValueError):
+        pass
+both = [e for e in ends.values() if 0 in e and 1 in e]
+both.sort(key=lambda e: int(os.path.basename(e[0])))
+for e in both[:1]:  # read AND write end held by the server itself, created first (lowest fd) = its jobserver
+    try:
+            fd = os.open(e[0], os.O_RDONLY | os.O_NONBLOCK)
+            n = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+            os.close(fd)
+            if n < low:
+                w = os.open(e[1], os.O_WRONLY | os.O_NONBLOCK)
+                os.write(w, b"|" * (fill - n)); os.close(w)
+                print(f"sccache-pool-heal: pool had {n} tokens, refilled to {fill}")
+    except OSError as x:
+        print(f"sccache-pool-heal: skipped ({x})")

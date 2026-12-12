@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""measure4: measure one command along four lanes: CPU, RAM, IO, storage .
+
+Every change should be measured along these 4 lanes, not just CPU. Every before/after comparison of a build,
+test, tool or config change uses this tool (or reports the same fields), so all numbers are comparable.
+
+Usage:  measure4 [--label NAME] [--path DIR]... [--guard] [--slice SLICE] [--prop KEY=VALUE]... [--log FILE] -- COMMAND [ARGS...]
+  --label  name of the measurement (default: the command's first word)
+  --path   directory whose storage is measured before/after (repeatable): the target dir, an output dir, a cache
+  --guard  wait until MemAvailable > 24 GiB and /proc/pressure/memory full avg10 < 5 (the fleet's guard: memory only, no CPU
+           load condition: only RAM and load are controlled)
+  --slice  systemd slice of the measurement's scope (builds: cmty-lanes.slice)
+  --prop   extra scope property, repeatable (e.g. --prop CPUQuota=400% --prop CPUWeight=25 --prop IOWeight=10); scopes take
+           no exec properties (Nice, IOSchedulingClass): use CPUWeight/IOWeight, or run measure4 inside a service unit
+  --log    JSONL history (default $CRST_SCRATCH/measure4.jsonl); one line per run
+
+measure4 must wrap the REAL work directly. Never measure `systemd-run … -- cargo …`: the build then runs in another
+cgroup and only the wrapper is measured (seen). For a durable, guarded build either run measure4 itself as
+the unit's command (`systemd-run --user --unit X --slice cmty-lanes.slice … -- measure4 --label L -- cargo …`) or let
+measure4 place its own scope (`measure4 --guard --slice cmty-lanes.slice --prop CPUQuota=400% --prop CPUWeight=25 -- cargo …`).
+measure4 refuses a COMMAND that starts with systemd-run.
+
+How each lane is measured (the command runs as the only workload of a fresh systemd scope of its own):
+  CPU      cgroup cpu.stat usage_usec of the scope: every process the command starts, also detached ones; plus wall time
+  RAM      cgroup memory.peak (whole tree; includes page cache and tmpfs/shmem the tree wrote), memory.swap.peak, and
+           the largest single process's max RSS (getrusage ru_maxrss of the reaped descendants)
+  IO       block reads/writes from getrusage ru_inblock/ru_oublock of the reaped descendants (x512 B). That source sees
+           ZFS writes; the cgroup's io.stat does not (ZFS writes back from its own kernel threads), so io.stat is
+           printed for reference only
+  Storage  bytes and file count of every --path before and after (du -sb style, apparent size), and the delta
+Caveats: a long-lived daemon started BEFORE the measurement (e.g. the kache daemon) is not in the scope; its share is
+not counted. Page cache inflates memory.peak on IO-heavy runs: compare like with like.
+"""
+import json, os, resource, subprocess, sys, time
+
+LOG_DEFAULT = os.path.join(os.environ.get("CRST_SCRATCH") or os.path.expanduser("~/.local/state/crst"), "measure4.jsonl")
+
+
+def human(n, unit="B"):
+    n = float(n)
+    for p in ("", "Ki", "Mi", "Gi", "Ti"):
+        if abs(n) < 1024 or p == "Ti":
+            return f"{n:.1f} {p}{unit}" if p else f"{int(n)} {unit}"
+        n /= 1024
+
+
+def tree_size(path):
+    total, files = 0, 0
+    for root, dirs, names in os.walk(path, onerror=lambda e: None):
+        for n in names:
+            try:
+                st = os.lstat(os.path.join(root, n))
+            except OSError:
+                continue
+            total += st.st_size
+            files += 1
+    return total, files
+
+
+def own_cgroup():
+    for line in open("/proc/self/cgroup"):
+        if line.startswith("0::"):
+            return "/sys/fs/cgroup" + line.strip()[3:]
+    return None
+
+
+def read_kv(path):
+    out = {}
+    try:
+        for line in open(path):
+            parts = line.split()
+            if len(parts) == 2:
+                out[parts[0]] = int(parts[1])
+    except OSError:
+        pass
+    return out
+
+
+def read_int(path):
+    try:
+        return int(open(path).read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def io_stat(path):
+    r = w = 0
+    try:
+        for line in open(path):
+            for f in line.split()[1:]:
+                k, _, v = f.partition("=")
+                if k == "rbytes":
+                    r += int(v)
+                elif k == "wbytes":
+                    w += int(v)
+    except OSError:
+        pass
+    return r, w
+
+
+def guard():
+    while True:
+        load1 = float(open("/proc/loadavg").read().split()[0])
+        avail = 0
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) * 1024
+        # Memory only (only RAM and load are controlled): swapping is what costs, CPU load is not.
+        full = 0.0
+        try:
+            for line in open("/proc/pressure/memory"):
+                if line.startswith("full"):
+                    full = float(line.split()[1].split("=")[1])
+        except OSError:
+            pass
+        if avail > 24 * 1024**3 and full < 5:
+            return
+        print(f"measure4: guard: available {human(avail)}, memory pressure full avg10 {full:.1f} % (load1 {load1:.1f}, not gated); waiting 120 s", file=sys.stderr)
+        time.sleep(120)
+
+
+def inner(args):
+    label, paths, log, cmd = args["label"], args["paths"], args["log"], args["cmd"]
+    cg = own_cgroup()
+    before = {p: tree_size(p) if os.path.isdir(p) else (0, 0) for p in paths}
+    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    t0 = time.monotonic()
+    rc = subprocess.call(cmd)
+    wall = time.monotonic() - t0
+    ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = read_kv(f"{cg}/cpu.stat").get("usage_usec") if cg else None
+    mem_peak = read_int(f"{cg}/memory.peak") if cg else None
+    swap_peak = read_int(f"{cg}/memory.swap.peak") if cg else None
+    cg_r, cg_w = io_stat(f"{cg}/io.stat") if cg else (0, 0)
+    after = {p: tree_size(p) if os.path.isdir(p) else (0, 0) for p in paths}
+    rec = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "label": label, "cmd": cmd, "exit": rc,
+        "cpu_s": round(cpu / 1e6, 2) if cpu is not None else round((ru1.ru_utime + ru1.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 2),
+        "wall_s": round(wall, 2),
+        "ram_peak_bytes": mem_peak, "swap_peak_bytes": swap_peak, "rss_max_bytes": ru1.ru_maxrss * 1024,
+        "io_read_bytes": (ru1.ru_inblock - ru0.ru_inblock) * 512, "io_write_bytes": (ru1.ru_oublock - ru0.ru_oublock) * 512,
+        "cgroup_io_rbytes": cg_r, "cgroup_io_wbytes": cg_w,
+        "storage": {p: {"before": before[p][0], "after": after[p][0], "delta": after[p][0] - before[p][0],
+                        "files_before": before[p][1], "files_after": after[p][1]} for p in paths},
+    }
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(f"measure4 [{label}] exit {rc}", file=sys.stderr)
+    print(f"  CPU      {rec['cpu_s']} CPU-s over {rec['wall_s']} s wall", file=sys.stderr)
+    print(f"  RAM      peak {human(mem_peak or 0)} (swap peak {human(swap_peak or 0)}), largest process {human(rec['rss_max_bytes'])}", file=sys.stderr)
+    print(f"  IO       read {human(rec['io_read_bytes'])}, written {human(rec['io_write_bytes'])} (cgroup io.stat r {human(cg_r)} w {human(cg_w)})", file=sys.stderr)
+    for p, s in rec["storage"].items():
+        print(f"  Storage  {p}: {human(s['before'])} -> {human(s['after'])} ({'+' if s['delta'] >= 0 else ''}{human(s['delta'])}; files {s['files_before']} -> {s['files_after']})", file=sys.stderr)
+    return rc
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "--inner":
+        sys.exit(inner(json.loads(argv[1])))
+    label, paths, log, use_guard, slice_, props = None, [], LOG_DEFAULT, False, None, []
+    while argv and argv[0] != "--":
+        a = argv.pop(0)
+        if a == "--label":
+            label = argv.pop(0)
+        elif a == "--slice":
+            slice_ = argv.pop(0)
+        elif a == "--prop":
+            props.append(argv.pop(0))
+        elif a == "--path":
+            paths.append(os.path.abspath(os.path.expanduser(argv.pop(0))))
+        elif a == "--log":
+            log = os.path.abspath(os.path.expanduser(argv.pop(0)))
+        elif a == "--guard":
+            use_guard = True
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            sys.exit(f"measure4: unknown option {a} (see --help)")
+    if not argv or argv[0] != "--" or len(argv) < 2:
+        sys.exit("measure4: usage: measure4 [--label NAME] [--path DIR]... [--guard] [--log FILE] -- COMMAND [ARGS...]")
+    cmd = argv[1:]
+    if os.path.basename(cmd[0]) == "systemd-run":
+        sys.exit("measure4: refusing to measure systemd-run: the work would run in another cgroup and only the wrapper "
+                 "would be measured. Use --slice/--prop, or run measure4 as the unit's command (see --help).")
+    label = label or os.path.basename(cmd[0])
+    if use_guard:
+        guard()
+    payload = json.dumps({"label": label, "paths": paths, "log": log, "cmd": cmd})
+    unit = f"m4-{''.join(c if c.isalnum() else '-' for c in label)[:40]}-{os.getpid()}"
+    # A fresh scope of its own, so the cgroup counters belong to this command alone.
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
+             "-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes"]
+    if slice_:
+        scope += [f"--slice={slice_}"]
+    for p in props:
+        scope += ["-p", p]
+    scope += ["--", sys.executable, os.path.abspath(__file__), "--inner", payload]
+    return subprocess.call(scope)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Capacity sampler and advice for the cmtymeet lanes on one machine.
+
+`cmty-capacity sample` (run every minute by cmty-capacity.timer) appends one line to
+$CRST_SCRATCH/capacity/samples.tsv: time, host CPU busy %, our cmty-lanes slice in cores,
+swap-in and swap-out in MB/s, memory available in GB, scratch free in GB, queued lands, and this container's
+CPU and memory pressure (PSI "full" and "some" avg60, percent of time our tasks wait).
+
+`cmty-capacity` prints the averages over the last 10 minutes and the advice the lane manager follows:
+ADD (room for one more worker), HOLD, or SHED (stop adding; pause a work-ahead lane).
+/proc/stat, /proc/vmstat and /proc/meminfo show the whole host, not only this container; host swap
+is logged for information only (the host is left as it is), the advice follows our own pressure.
+"""
+import os, shutil, subprocess, sys, time
+
+S = os.environ.get("CRST_SCRATCH") or os.path.expanduser("~/.local/state/crst")
+D = f"{S}/capacity"
+F = f"{D}/samples.tsv"
+STATE = f"{D}/last.raw"
+SLICE = "cmty-lanes.slice"
+
+
+def raw():
+    cpu = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+    vm = dict(l.split() for l in open("/proc/vmstat"))
+    mem = dict(l.split(":") for l in open("/proc/meminfo"))
+    out = subprocess.run(["systemctl", "--user", "show", SLICE, "-p", "CPUUsageNSec", "--value"],
+                         capture_output=True, text=True).stdout.strip()
+    return {
+        "t": time.time(),
+        "busy": sum(cpu) - cpu[3] - cpu[4],
+        "total": sum(cpu),
+        "slice_ns": int(out) if out.isdigit() else 0,
+        "swpin": int(vm["pswpin"]),
+        "swpout": int(vm["pswpout"]),
+        "avail_gb": int(mem["MemAvailable"].split()[0]) / 1048576,
+    }
+
+
+def psi(kind, field):
+    try:
+        for l in open(f"/sys/fs/cgroup/{kind}.pressure"):
+            if l.startswith(field):
+                return float(l.split("avg60=")[1].split()[0])
+    except OSError:
+        pass
+    return 0.0
+
+
+def queued():
+    tk = f"{S}/land-queue/tickets"
+    if not os.path.isdir(tk):
+        return 0
+    return sum(1 for t in os.listdir(tk)
+               if len(t.split("-")) > 1 and t.split("-")[1].isdigit() and os.path.isdir(f"/proc/{t.split('-')[1]}"))
+
+
+def sample():
+    os.makedirs(D, exist_ok=True)
+    now = raw()
+    if os.path.exists(STATE):
+        prev = dict(l.split("\t") for l in open(STATE).read().splitlines())
+        prev = {k: float(v) for k, v in prev.items()}
+        dt = now["t"] - prev["t"]
+        if 0 < dt < 600:
+            page_mb = os.sysconf("SC_PAGE_SIZE") / 1048576
+            busy = 100 * (now["busy"] - prev["busy"]) / max(1, now["total"] - prev["total"])
+            cores = (now["slice_ns"] - prev["slice_ns"]) / 1e9 / dt
+            sin = (now["swpin"] - prev["swpin"]) * page_mb / dt
+            sout = (now["swpout"] - prev["swpout"]) * page_mb / dt
+            free_gb = shutil.disk_usage(S).free / 1e9
+            with open(F, "a") as f:
+                f.write(f"{int(now['t'])}\t{busy:.0f}\t{cores:.1f}\t{sin:.1f}\t{sout:.1f}\t"
+                        f"{now['avail_gb']:.0f}\t{free_gb:.0f}\t{queued()}\t"
+                        f"{psi('cpu', 'full'):.0f}\t{psi('memory', 'some'):.1f}\n")
+    with open(STATE, "w") as f:
+        f.write("\n".join(f"{k}\t{v}" for k, v in now.items()))
+
+
+def status(minutes=10):
+    if not os.path.exists(F):
+        print("no samples yet (is cmty-capacity.timer running?)")
+        return 1
+    cut = time.time() - minutes * 60
+    rows = [l.split("\t") for l in open(F).read().splitlines()]
+    rows = [[float(x) for x in r] for r in rows if len(r) == 10 and float(r[0]) >= cut]
+    if not rows:
+        print(f"no samples in the last {minutes} minutes")
+        return 1
+    avg = lambda i: sum(r[i] for r in rows) / len(rows)
+    peak = lambda i: max(r[i] for r in rows)
+    busy, cores, sin, sout = avg(1), avg(2), avg(3), avg(4)
+    avail, free, q = rows[-1][5], rows[-1][6], rows[-1][7]
+    cpu_full, mem_some = avg(8), avg(9)
+    print(f"last {minutes} min ({len(rows)} samples): host CPU {busy:.0f}% (peak {peak(1):.0f}%), "
+          f"our lanes {cores:.1f} cores (peak {peak(2):.1f}, cap 30), swap in/out {sin:.1f}/{sout:.1f} MB/s, "
+          f"RAM available {avail:.0f} GB, scratch free {free:.0f} GB, lands queued {q:.0f}; "
+          f"our CPU pressure {cpu_full:.0f}% full, memory pressure {mem_some:.1f}% some")
+    # Target: keep the host deliberately oversubscribed at 120-150 % so no cycle idles;
+    # the scheduler shares it with the other users and CPUWeight keeps landings first. A busy host is
+    # therefore normal, not a reason to shed (host swap counts only as real thrashing: it includes the other
+    # users). SHED only when our memory thrashes, a resource runs low, or our
+    # tasks mostly wait; ADD while memory and disk have room and our tasks are not starved.
+    # No CPU condition (only RAM and load are controlled): memory, swap-in, disk only.
+    if mem_some > 10 or sin > 150 or avail < 12 or free < 300:
+        advice = "SHED: no new workers; pause a work-ahead lane if it persists"
+    elif mem_some < 3 and avail > 24 and free > 500:
+        advice = "ADD: room for one more worker"
+    else:
+        advice = "HOLD: keep the current workers"
+    print(advice)
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["sample"]:
+        sample()
+    else:
+        sys.exit(status(int(sys.argv[1]) if sys.argv[1:2] and sys.argv[1].isdigit() else 10))

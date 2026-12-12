@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""cmty-dylib: the lane-only third-party dylib for test builds (Bevy's `bevy_dylib`/`dynamic_linking` pattern).
+
+Why: every test binary links its whole third-party closure again (460-526 rlibs per link). With the closure in ONE Rust dylib,
+a test link reads ~45 rlibs + 2 shared objects: -20..-45 % link CPU, -35..-45 % link RAM, -35 % test-binary storage
+(the pilot report). The same way as Bevy, lanes only.
+
+What exists where (nothing in any public manifest; CI and release builds are byte-for-byte unchanged):
+  - the crate `cmtymt-dylib` (CRATE below, the one name; scheme <org>-<role>) is GENERATED per build selection into
+    `<workspace root>.dylib/<key>/`, a standalone workspace next to the generated integration workspace, with the workspace's
+    Cargo.lock, [patch] and [profile] tables, so its third-party units are the SAME units the test build compiles (same
+    package ids, versions and features: taken from `cargo tree` of exactly that selection). Like bevy_dylib it is crate-type
+    dylib and only links the closure (`use` of each crate), nothing else. Its library name carries the key
+    (`cmtymt_dylib_<key>`), so test binaries of another selection keep their own shared object (no stale binary ever loads a
+    dylib it was not linked against).
+  - the switch is Bevy's "command line instead of Cargo.toml": `cmty-dylib-wrap` (the RUSTC_WRAPPER in front of kache-corbet)
+    gives test-harness units `--cfg cmtymt_dylib --extern cmtymt_dylib=<this .so>`; each test crate root carries
+    `#[cfg(all(cmtymt_dylib, not(target_family = "wasm")))] use cmtymt_dylib;`, inert everywhere else.
+  - one deliberate difference to Bevy: a custom cfg instead of a cargo feature (a feature needs an optional dependency in the
+    public Cargo.toml, which cargo resolves even when the feature is off: outsiders could not build).
+
+Usage (cbuild calls it when CMTY_DYLIB=1 for `cbuild <lane> test ...`):
+  cmty-dylib prepare --target-dir <dir> -- <the cargo test arguments>
+    Generates and builds the dylib for that selection into <dir> (through cmty-dylib-wrap, so the dylib unit gets
+    -C prefer-dynamic), prints `CMTY_DYLIB_LIB=<path of the .so>` on stdout. Prints nothing when the build should stay static
+    (another --target, nothing third-party, any failure): the caller then builds exactly as without it. Never fails a build.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+
+CRATE = "cmtymt-dylib"            # (role "dylib"); the ONE place the name is spelled
+LIB = CRATE.replace("-", "_")     # the extern name test roots `use`
+CFG = "cmtymt_dylib"              # set only by cmty-dylib-wrap, only on test-harness units
+GEN = 1                           # bump when the generated crate's shape changes
+KEEP = 4                          # generated keys kept per workspace and shared objects per target dir
+HERE = os.path.dirname(os.path.abspath(__file__))
+WRAP = os.path.join(HERE, "cmty-dylib-wrap")
+
+# cargo options that decide WHICH packages and features a build resolves; everything else (--no-run, --lib, --test X, -j,
+# --message-format, ...) does not change the resolution and is not passed to `cargo tree`.
+SEL_VALUE = {"-p", "--package", "--exclude", "-F", "--features", "--manifest-path", "--target", "--config", "-Z"}
+SEL_FLAG = {"--workspace", "--all", "--all-features", "--no-default-features", "--locked", "--offline", "--frozen"}
+
+
+def say(msg):
+    print(f"cmty-dylib: {msg}", file=sys.stderr)
+
+
+def selection(args):
+    out, target, i = [], None, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        name, eq, val = a.partition("=")
+        if a.startswith("-p") and len(a) > 2 and not a.startswith("--"):
+            out.append(a)
+        elif name in SEL_VALUE:
+            if not eq:
+                i += 1
+                val = args[i] if i < len(args) else ""
+            if name == "--target":
+                target = val
+            else:
+                out += [name, val]
+        elif a in SEL_FLAG:
+            out.append(a)
+        i += 1
+    return out, target
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{json.dumps(k)} = {toml_value(x)}" for k, x in v.items()) + " }"
+    raise TypeError(type(v))
+
+
+def toml_tables(prefix, table):
+    """[prefix] with its scalar keys, then nested tables (profiles: [profile.dev.package."*"])."""
+    lines, nested = [], []
+    for k, v in table.items():
+        (nested if isinstance(v, dict) and prefix.startswith("profile") else lines).append((k, v))
+    out = [f"[{prefix}]"] + [f"{json.dumps(k)} = {toml_value(v)}" for k, v in lines]
+    for k, v in nested:
+        out += toml_tables(f"{prefix}.{json.dumps(k)}", v)
+    return out
+
+
+def generate(root, deps):
+    """deps: sorted [(name, version, [features])] -> (key, dir). Idempotent; written via rename."""
+    man = tomllib.load(open(os.path.join(root, "Cargo.toml"), "rb"))
+    extra = []
+    for src, entries in sorted(man.get("patch", {}).items()):
+        extra.append(f"[patch.{json.dumps(src)}]")
+        extra += [f"{json.dumps(n)} = {toml_value(e)}" for n, e in sorted(entries.items())]
+    for name, prof in sorted(man.get("profile", {}).items()):
+        extra += toml_tables(f"profile.{json.dumps(name)}", prof)
+    body = [f"d_{n.replace('-', '_')}_{v.replace('.', '_').replace('-', '_').replace('+', '_')} = "
+            f"{{ package = {json.dumps(n)}, version = \"={v}\", default-features = false, features = {toml_value(f)} }}"
+            for n, v, f in deps]
+    key = hashlib.sha256(json.dumps([GEN, LIB, deps, extra]).encode()).hexdigest()[:12]
+    d = os.path.join(root.rstrip("/") + ".dylib", key)
+    if not os.path.exists(os.path.join(d, "src", "lib.rs")):
+        tmp = d + f".tmp{os.getpid()}"
+        os.makedirs(os.path.join(tmp, "src"), exist_ok=True)
+        with open(os.path.join(tmp, "Cargo.toml"), "w") as f:
+            f.write("# Generated by cmty-dylib (lane test builds only; never part of a repository). Do not edit.\n"
+                    f'[package]\nname = "{CRATE}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
+                    f'[lib]\nname = "{LIB}_{key}"\ncrate-type = ["dylib"]\n\n[dependencies]\n' + "\n".join(body) +
+                    "\n\n[workspace]\n\n" + "\n".join(extra) + "\n")
+        with open(os.path.join(tmp, "src", "lib.rs"), "w") as f:
+            f.write("//! Generated by cmty-dylib: like bevy_dylib, this crate only links the third-party closure of one lane\n"
+                    "//! test selection into one dylib. Nothing else.\n"
+                    "#![allow(unused_imports, clippy::single_component_path_imports)]\n" +
+                    "".join(f"use {b.split(' = ', 1)[0]};\n" for b in body))
+        try:
+            os.rename(tmp, d)
+        except OSError:  # another run won the race; same content by construction
+            shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copyfile(os.path.join(root, "Cargo.lock"), os.path.join(d, "Cargo.lock"))
+    os.utime(d)
+    gens = sorted((os.path.join(os.path.dirname(d), x) for x in os.listdir(os.path.dirname(d)) if ".tmp" not in x),
+                  key=os.path.getmtime, reverse=True)
+    for old in gens[KEEP:]:
+        shutil.rmtree(old, ignore_errors=True)
+    return key, d
+
+
+def prepare(target_dir, cargo_args):
+    sel, target = selection(cargo_args)
+    host = next((l.split()[1] for l in run(["rustc", "-vV"]).stdout.splitlines() if l.startswith("host:")), "")
+    if target:  # cargo then builds into <dir>/<triple>/, and cmty-dylib-wrap leaves --target units alone
+        return say(f"--target {target}: stays static")
+    mp = [a for i, a in enumerate(sel) if i and sel[i - 1] == "--manifest-path"]
+    loc = run(["cargo", "locate-project", "--workspace", "--message-format", "plain"] + (["--manifest-path", mp[0]] if mp else []))
+    if loc.returncode:
+        return say(f"locate-project failed: {loc.stderr.strip()[:200]}")
+    root = os.path.dirname(loc.stdout.strip())
+    tree = run(["cargo", "tree"] + sel + ["-e", "normal,dev,no-proc-macro", "--target", host, "--prefix", "none",
+                                         "-f", "{p}|{f}"])
+    if tree.returncode:
+        return say(f"cargo tree failed: {tree.stderr.strip()[-300:]}")
+    deps, skipped = set(), 0
+    for line in tree.stdout.splitlines():
+        line = line.strip().removesuffix(" (*)")
+        if not line:
+            continue
+        pv, _, feats = line.partition("|")
+        if "(" in pv:  # path (first-party) or git source: linked statically as today
+            skipped += "(/" not in pv
+            continue
+        name, ver = pv.rsplit(" v", 1)
+        deps.add((name, ver, tuple(sorted(f for f in feats.split(",") if f))))
+    if not deps:
+        return say("no third-party crates in this selection: stays static")
+    key, d = generate(root, sorted((n, v, list(f)) for n, v, f in deps))
+    env = dict(os.environ, CMTY_DYLIB_NEXT=os.environ.get("RUSTC_WRAPPER", ""), RUSTC_WRAPPER=WRAP)
+    env.pop("CMTY_DYLIB_LIB", None)
+    flags = [a for a in sel if a in ("--offline", "--frozen")]
+    b = run(["cargo", "build", "--manifest-path", os.path.join(d, "Cargo.toml"), "--target-dir", target_dir, "--lib",
+             "--message-format", "json"] + flags, env=env)
+    so = None
+    for line in b.stdout.splitlines():
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if m.get("reason") == "compiler-artifact" and m["target"]["name"] == f"{LIB}_{key}":
+            so = next((f for f in m["filenames"] if f.endswith(".so")), None)
+    if b.returncode or not so:
+        return say(f"dylib build failed (stays static): {b.stderr.strip()[-400:]}")
+    # cargo reports the uplifted copy (<dir>/debug/); the test harnesses live in deps/, next to the original and the libstd
+    # copy, which is what their RUNPATH $ORIGIN finds
+    deps_dir = os.path.join(os.path.dirname(so), "deps")
+    if os.path.isfile(os.path.join(deps_dir, os.path.basename(so))):
+        so = os.path.join(deps_dir, os.path.basename(so))
+    deps_dir = os.path.dirname(so)
+    sos = sorted((os.path.join(deps_dir, x) for x in os.listdir(deps_dir)
+                  if x.startswith(f"lib{LIB}_") and x.endswith(".so")), key=os.path.getmtime, reverse=True)
+    os.utime(so)
+    for old in [s for s in sos if s != so][KEEP - 1:]:
+        os.unlink(old)
+    say(f"{len(deps)} third-party crates in {os.path.basename(so)} ({skipped} git sources stay static)")
+    print(f"CMTY_DYLIB_LIB={so}")
+
+
+def main(argv):
+    if len(argv) >= 4 and argv[0] == "prepare" and argv[1] == "--target-dir" and "--" in argv:
+        try:
+            prepare(argv[2], argv[argv.index("--") + 1:])
+        except Exception as e:  # never fail the caller's build: it simply stays static
+            say(f"internal error, stays static: {e!r}")
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

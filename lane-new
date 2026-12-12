@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+CRST_ROOT=${CRST_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)}; CRST_SCRATCH=${CRST_SCRATCH:-$HOME/.local/state/crst}; export CRST_ROOT CRST_SCRATCH
+# lane-new: create a worker lane in the one standard layout.
+# Usage: lane-new <lane>
+#   $CRST_SCRATCH/<lane>/ws      workspace clones (cargo xtask --root $CRST_SCRATCH/<lane>/ws)
+#   $CRST_SCRATCH/<lane>/target  cargo target dir (passed as a flag; cbuild does it)
+#   $CRST_SCRATCH/<lane>/tmp     TMPDIR
+#   $CRST_SCRATCH/<lane>/logs    full build logs (never read whole into a context)
+#   $CRST_SCRATCH/<lane>/STATE   machine-readable lane state, kept current
+# Repositories the lane does not change are READ-ONLY views (xtask lane), never symlinks into $CRST_SCRATCH/ws.
+# Convert an old lane with lane-convert <lane>. Add a repo with: cd <lane>/ws/<a worktree> && xtask lane <lane> <repo>.
+set -eu
+if [ $# -ne 1 ]; then
+    echo "usage: lane-new <lane>" >&2
+    exit 2
+fi
+lane="$1"
+dir="$CRST_SCRATCH/$lane"
+# Target and TMPDIR follow cache_layout.py (today both in $dir; prepared: below /caches, see its header). ws, logs, STATE stay here.
+cl="$CRST_ROOT/cache_layout.py"
+tgt=$(python3 "$cl" target "$lane") && ltmp=$(python3 "$cl" tmp "$lane") || exit 2
+mkdir -p "$dir/ws" "$tgt" "$ltmp" "$dir/logs"
+if [ ! -f "$dir/STATE" ]; then
+    cat >"$dir/STATE" <<EOF
+lane = "$lane"
+owner = ""          # PROGRESS prefix
+branch = ""         # branch holding unlanded work
+commits = []        # unlanded commits, "repo@sha"
+landed = []         # landed commits, "repo@sha"
+next = ""           # the single next step
+blocked_on = ""     # empty, or who/what
+EOF
+fi
+echo "lane $lane ready: $dir"
+echo "in every shell: . $CRST_ROOT/build-env.sh; export TMPDIR=$ltmp"
+echo "build: $CRST_ROOT/cbuild $lane check|test|clippy ..."

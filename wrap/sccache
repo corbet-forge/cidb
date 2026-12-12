@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# CC / CXX for build scripts: `CC="<this file> cc"` is `sccache cc` behind the same server guard as sccache-wrap.
+# Named `sccache` on purpose: cc-rs recognises a compiler wrapper by its file name (sccache, ccache, cachepot, distcc).
+# sccache 0.18 has no client-side switch against auto-start: a client that finds the port refusing starts a server of its own, and
+# a build script's `sccache cc` runs inside the lane's bounded cmty-run-... scope, so that server would live (and die) there. The
+# port is checked first (a loopback connect, about 1 ms); when nothing answers sccache-up starts the UNIT, and when that fails the
+# compile fails with a clear message instead of starting a bare server.
+export SCCACHE_SERVER_PORT="${SCCACHE_SERVER_PORT:-4230}"
+if ! : 2>/dev/null 9<>"/dev/tcp/127.0.0.1/$SCCACHE_SERVER_PORT"; then
+    "$(dirname "$(readlink -f "$0")")/../sccache-up" || exit 1
+fi
+exec "$HOME/.cargo/bin/sccache" "$@"

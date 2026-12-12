@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""target-seed <target-dir> [--dry] [--from <warm-target-dir>]: seed a NEW cargo target directory from the most similar WARM one.
+
+Why: sccache cannot cache proc-macro crates and build scripts (crate type), so every new target directory compiled the same ones
+again from scratch (522 target dirs under $CRST_SCRATCH, each ~600 CPU-s cold for a mid-size lane). Their fingerprints do not
+depend on the lane path, so units copied from a sibling are fresh; first-party crates (workspace/path) are NEVER seeded and always rebuild from the lane's own sources (copied artifacts looked fresher than the lane's sources by mtime -> bogus errors / false greens).
+
+What it does (all or nothing per attempt, never fatal; exit status is always 0, one line on stdout):
+  - Skips when <dir>/.seed exists, or <dir>/debug exists without it (an already used directory is never touched).
+  - Candidates: the same directory name in other lanes (target, target-test, target-own, target-s<hash>, ...) plus, for
+    "target", the integration root's, jbot's and smoke's. Ranked by the overlap (Jaccard) of the workspace member lists of
+    the two lanes' ws/Cargo.toml (same members -> same feature unification -> same unit hashes), then by recency.
+  - A candidate is used only when no cargo holds a lock in it (shared non-blocking flock on its .cargo-*lock files, kept
+    during the copy), so a half-written unit is never copied.
+  - Copies debug/deps, debug/build, debug/.fingerprint (in this order: a unit without its fingerprint just rebuilds) with
+    `cp -a --reflink=always` (ZFS block cloning; files under 1 MiB use --reflink=auto, they are cheap either way). A large
+    file that cannot be cloned aborts the seed: the fallback is an EMPTY directory, never a slow full copy. 180 s cap.
+  - Skips hash-less deps files (cwlt's libcwlt.rlib is shared between feature sets), incremental/, examples/.
+  - Cargo itself rebases the OUT_DIR paths of copied build-script outputs (root-output), so they point into the new directory.
+OFF by default since then (see the cache notes): kache now caches proc-macros, build scripts and
+build-script runs, which were the reason for seeding, and seeding copied units of whichever producer built the source dir
+without a check (mixed-producer artifacts spread that way ). Opt in per run: CMTY_TARGET_SEED=1. Writes <dir>/.seed: "done <source> <files> <seconds>s" or "failed <reason>".
+"""
+import fcntl, glob, os, re, subprocess, sys, time
+
+SCRATCH = os.environ.get("CRST_SCRATCH") or os.path.expanduser("~/.local/state/crst")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import cache_layout  # where lane targets live (scratch today; prepared: /caches/cargo/targets, one dataset per clone family)
+CAP_S = 180
+HASHED = re.compile(r"-[0-9a-f]{16}(\.|$)")
+
+
+def members(lane_dir):
+    t = None
+    for rel in (("ws", "Cargo.toml"), ("Cargo.toml",)):
+        try:
+            t = open(os.path.join(lane_dir, *rel)).read()
+            break
+        except OSError:
+            continue
+    if t is None:
+        return None
+    m = re.search(r"(?s)^members = \[(.*?)\n\]", t, re.M)
+    return set(re.findall(r'"([^"]+)"', m.group(1))) if m else None
+
+
+def profile_sig(lane_dir):
+    """The [profile.*] part of a lane's generated manifest without the per-lane `incremental = true` tables: equal text = equal
+    profiles = equal unit hashes for every dependency (a profile change, e.g. proc-macros at opt-level 0, changes them all)."""
+    for rel in (("ws", "Cargo.toml"), ("Cargo.toml",)):
+        try:
+            t = open(os.path.join(lane_dir, *rel)).read()
+        except OSError:
+            continue
+        i = t.find("[profile.")
+        if i < 0:
+            return None
+        body = re.sub(r'\[profile\.dev\.package\."[^"]+"\]\nincremental = true\n', "", t[i:])
+        return hash(body)
+    return None
+
+
+def lane_of(target):
+    """The lane directory whose ws/Cargo.toml describes a target directory. In the caches layout the target sits below
+    /caches/cargo/targets/<prefix>-<lane>/, the manifest still in $CRST_SCRATCH/<lane>/."""
+    d = os.path.dirname(target)
+    if cache_layout.layout() == "caches":
+        base, pre = os.path.basename(d), cache_layout.prefix() + "-"
+        if os.path.dirname(d) == cache_layout.targets_root() and base.startswith(pre):
+            return os.path.join(SCRATCH, base[len(pre):])
+    return d
+
+
+def candidates(dest):
+    name = os.path.basename(dest)
+    found = set(glob.glob(cache_layout.seed_glob(name)))
+    if name == "target" and cache_layout.layout() == "scratch":  # a clone never crosses datasets (EXDEV)
+        found |= {os.path.join(SCRATCH, "ws", "target"), os.path.join(SCRATCH, "jbot", "target"), os.path.join(SCRATCH, "smoke", "target")}
+    mine = members(lane_of(dest))
+    my_sig = profile_sig(lane_of(dest))
+    ranked = []
+    for c in found:
+        fp = os.path.join(c, "debug", ".fingerprint")
+        if os.path.realpath(c) == os.path.realpath(dest) or not os.path.isdir(fp):
+            continue
+        try:
+            n = len(os.listdir(fp))
+            mt = os.stat(fp).st_mtime
+        except OSError:
+            continue
+        if n < 200:  # not warm
+            continue
+        other = members(lane_of(c))
+        sim = 0.0
+        if mine and other:
+            sim = len(mine & other) / len(mine | other)
+        age_days = (time.time() - mt) / 86400
+        if my_sig is not None and profile_sig(lane_of(c)) == my_sig:
+            sim += 1.0  # same profiles: its proc-macro and dependency units are the very ones this directory needs
+        # overlap decides, a week-old directory has lost ~0.2 of it (the lock and the features moved on meanwhile)
+        ranked.append((sim - 0.03 * min(age_days, 10), mt, c, sim))
+    ranked.sort(reverse=True)
+    ranked = [(r[3], r[1], r[2]) for r in ranked]  # r[3] may exceed 1.0 (profile bonus)
+    return ranked
+
+
+def lock_all(src):
+    held = []
+    for f in (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"):
+        p = os.path.join(src, "debug", f)
+        if not os.path.exists(p):
+            continue
+        fh = open(p, "rb")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            for h in held:
+                h.close()
+            fh.close()
+            return None
+        held.append(fh)
+    return held
+
+
+THIRD_PARTY = ("/.cargo/registry/", "/.cargo/git/", "/rustlib/")
+
+
+def _norm(n):
+    return n.replace("-", "_")
+
+
+def _unit_name(fname):
+    """'cpsd-08fd9136bd3c9598.d' / 'libcpsd-<h>.rlib' / 'build_script_build-<h>' -> normalized crate name (None if no hash)."""
+    m = re.match(r"(?:lib)?(.+?)-[0-9a-f]{16}(?:\.|$)", fname)
+    return _norm(m.group(1)) if m else None
+
+
+def first_party_names(src_debug):
+    """Normalized names of every crate built from sources outside the cargo registry/git checkouts (workspace and path
+    crates, their build scripts included). Their artifacts and fingerprints are never seeded: cargo's freshness check
+    compares mtimes, so a copied (newer) artifact would hide the lane's own, older sources (stale or false-green builds)."""
+    names = set()
+    for pat in ("deps/*.d", "build/*/*.d"):
+        for d in glob.glob(os.path.join(src_debug, pat)):
+            try:
+                with open(d) as fh:
+                    head = fh.readline()
+            except OSError:
+                continue
+            srcs = head.split(": ", 1)[-1].split()
+            if not srcs or any(t in x for x in srcs[:1] for t in THIRD_PARTY):
+                continue
+            if "/build/" in d and "/deps/" not in d:
+                # build script: package name is the build/<pkg>-<hash> directory
+                n = _unit_name(os.path.basename(os.path.dirname(d)))
+            else:
+                n = _unit_name(os.path.basename(d))
+            if n:
+                names.add(n)
+    return names
+
+
+def files_of(src_debug, sub, skip=frozenset()):
+    base = os.path.join(src_debug, sub)
+    out = []
+    for root, dirs, files in os.walk(base):
+        if skip and root != base and os.path.dirname(root) == base and _unit_name(os.path.basename(root)) in skip:
+            dirs[:] = []
+            continue
+        for f in files:
+            if skip and root == base and _unit_name(f) in skip:
+                continue
+            rel = os.path.relpath(os.path.join(root, f), src_debug)
+            if sub == "deps" and not HASHED.search(f):
+                continue
+            out.append(rel)
+        for d in dirs:  # symlinks to directories show up in dirs
+            p = os.path.join(root, d)
+            if os.path.islink(p) and not (skip and root == base and _unit_name(d) in skip):
+                out.append(os.path.relpath(p, src_debug))
+    return out
+
+
+def cp(src_debug, dest_debug, rels, flag):
+    for i in range(0, len(rels), 2000):
+        chunk = rels[i:i + 2000]
+        r = subprocess.run(["cp", "-a", "--reflink=" + flag, "--parents", "-t", dest_debug] + chunk, cwd=src_debug,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=CAP_S)
+        if r.returncode != 0:
+            return r.stderr.strip().splitlines()[-1][:200] if r.stderr.strip() else "cp failed"
+    return None
+
+
+def seed(dest, dry, forced=None):
+    dest = os.path.abspath(dest)
+    state = os.path.join(dest, ".seed")
+    if os.path.exists(state) or os.path.isdir(os.path.join(dest, "debug")):
+        return "skipped: directory already in use"
+    if not dry:
+        os.makedirs(dest, exist_ok=True)
+        lockf = open(os.path.join(dest, ".seed.lock"), "w")
+        fcntl.flock(lockf, fcntl.LOCK_EX)  # concurrent xtask threads: the first seeds, the others wait and then skip
+        if os.path.exists(state) or os.path.isdir(os.path.join(dest, "debug")):
+            return "skipped: directory already in use"
+    t0 = time.time()
+    cands = [(1.0, 0, os.path.abspath(forced))] if forced else candidates(dest)
+    if not cands:
+        if not dry:
+            open(state, "w").write("failed no warm source\n")
+        return "no warm source"
+    for sim, mt, src in cands[:8]:
+        held = lock_all(src)
+        if held is None:
+            continue  # a cargo is working in it
+        if dry:
+            return "would seed from %s (member overlap %.2f)" % (src, sim)
+        src_debug = os.path.join(src, "debug")
+        dest_debug = os.path.join(dest, "debug")
+        os.makedirs(dest_debug, exist_ok=True)
+        open(state, "w").write("started %s\n" % src)
+        total = 0
+        fp_names = first_party_names(src_debug)
+        for sub in ("deps", "build", ".fingerprint"):
+            rels = files_of(src_debug, sub, fp_names)
+            big = [r for r in rels if os.lstat(os.path.join(src_debug, r)).st_size >= 1 << 20 and not os.path.islink(os.path.join(src_debug, r))]
+            bigset = set(big)
+            small = [r for r in rels if r not in bigset]
+            try:
+                err = cp(src_debug, dest_debug, big, "always") if big else None
+                if err is None and small:
+                    err = cp(src_debug, dest_debug, small, "auto")
+            except subprocess.TimeoutExpired:
+                err = "timeout after %ds" % CAP_S
+            if err:
+                open(state, "w").write("failed %s: %s\n" % (src, err))
+                return "failed (%s); empty directory used" % err
+            total += len(rels)
+        msg = "done %s %d files %.0fs overlap %.2f" % (src, total, time.time() - t0, sim)
+        open(state, "w").write(msg + "\n")
+        return msg
+    if not dry:
+        open(state, "w").write("failed all candidates busy\n")
+    return "no idle warm source"
+
+
+if __name__ == "__main__":
+    forced = None
+    if "--from" in sys.argv:
+        forced = sys.argv[sys.argv.index("--from") + 1]
+        sys.argv.pop(sys.argv.index("--from") + 1)
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if os.environ.get("CMTY_NO_TARGET_SEED") or not os.environ.get("CMTY_TARGET_SEED"):
+        print("target-seed: off (default since then; CMTY_TARGET_SEED=1 opts in)")
+        sys.exit(0)
+    if not args:
+        print("usage: target-seed <target-dir> [--dry]")
+        sys.exit(0)
+    try:
+        print("target-seed:", seed(args[0], "--dry" in sys.argv, forced))
+    except Exception as e:  # never fatal: the caller continues with an empty directory
+        print("target-seed: error (%s); empty directory used" % e)
+    sys.exit(0)

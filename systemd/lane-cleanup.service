@@ -1,0 +1,9 @@
+[Unit]
+Description=Remove cargo target dirs of idle, merged cmtymeet lanes
+
+[Service]
+EnvironmentFile=-%h/.config/crst/settings
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=%h/.local/share/crst/lane-cleanup.sh --apply

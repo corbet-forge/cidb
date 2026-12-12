@@ -1,0 +1,32 @@
+#!/bin/sh
+# cmty-dylib-wrap: RUSTC_WRAPPER for lane test builds with the third-party dylib (cmty-dylib).
+# Next hop: $CMTY_DYLIB_NEXT (kache-corbet in lanes; empty = rustc directly). It changes the argv of exactly two kinds of
+# units, so the compile cache keys them as what they are; every other unit passes through byte-identical (same key):
+#  - the generated dylib (crate name cmtymt_dylib_<key>): + -C prefer-dynamic. Measured necessary on rustc 1.99: without
+#    it the dylib embeds std and every test link that uses it fails ("cannot satisfy dependencies so `std` only shows up
+#    once"). Afterwards the toolchain's libstd-*.so is copied next to it once, for direct runs.
+#  - test-harness units (--test), when cbuild named a built dylib in CMTY_DYLIB_LIB and the build is native (no --target):
+#    + --cfg cmtymt_dylib --check-cfg cfg(cmtymt_dylib) --extern cmtymt_dylib=<.so> -L dependency=<its dir>
+#    + RUNPATH $ORIGIN (the dylib and the libstd copy sit in the same deps/ dir: direct runs from any cwd, and binaries
+#      restored by kache into other target dirs, resolve without LD_LIBRARY_PATH; rustc's -C rpath does not survive that).
+#    A test root without the `use cmtymt_dylib;` line never loads the extern and links statically as before.
+# Never use this as RUSTC_WORKSPACE_WRAPPER: kache does not cache behind one, and cargo rebuilds every member under it.
+rustc="$1"; shift
+next="${CMTY_DYLIB_NEXT:-}"
+case " $* " in
+  *" --crate-name cmtymt_dylib_"*)
+    $next "$rustc" "$@" -C prefer-dynamic || exit $?
+    out=$(printf '%s\n' "$@" | sed -n '/^--out-dir$/{n;p;q}')
+    for f in "$("$rustc" --print target-libdir)"/libstd-*.so; do
+      [ -n "$out" ] && ! cmp -s "$f" "$out/${f##*/}" && cp -p "$f" "$out/"
+    done
+    exit 0 ;;
+  *" --test "*)
+    case " $* " in *" --target "*) exec $next "$rustc" "$@" ;; esac
+    if [ -n "${CMTY_DYLIB_LIB:-}" ] && [ -f "$CMTY_DYLIB_LIB" ]; then
+      exec $next "$rustc" "$@" --cfg cmtymt_dylib --check-cfg 'cfg(cmtymt_dylib)' --extern "cmtymt_dylib=$CMTY_DYLIB_LIB" \
+        -L "dependency=${CMTY_DYLIB_LIB%/*}" -C 'link-arg=-Wl,-rpath,$ORIGIN'
+    fi
+    exec $next "$rustc" "$@" ;;
+  *) exec $next "$rustc" "$@" ;;
+esac

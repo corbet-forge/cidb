@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# sccache-serve: the process of sccache.service (Type=notify): runs the sccache server in the FOREGROUND and keeps it healthy
+#.
+#  - The server is a child of this script, so it lives in the service's cgroup and CPU slice for good; systemd restarts the
+#    whole service when it dies (Restart=always), and `sccache --stop-server` by a worker just becomes a restart.
+#  - Health: every $CMTY_SCCACHE_HC_INTERVAL seconds the port must accept a connection AND `sccache --show-stats` must answer
+#    within $CMTY_SCCACHE_HC_TIMEOUT. A healthy answer sends WATCHDOG=1. A slow answer alone never costs the ping: the server
+#    is only declared hung (pings withheld, so WatchdogSec in the unit restarts the service) when at least $CMTY_SCCACHE_HC_MIN_BAD
+#    checks in a row failed AND the server process has used no CPU at all for $CMTY_SCCACHE_STALL seconds (a server that accepts but
+#    never answers, as , sits at 0% CPU; a busy one, load 100+ , keeps burning ticks). A server that
+#    exits is restarted at once, as before.
+#  - The soft open-files limit is raised to the hard limit: systemd leaves the soft limit at 1024 and the server died with
+#    "Too many open files" (exit status 2) under 100+ parallel compiles  (6 crashes in 11 minutes).
+#  - Takes over from a foreign server on the port (asks it to shut down first); refuses if it will not go: two servers must
+#    never share the cache.
+# Test knobs: CMTY_SCCACHE_BIN, SCCACHE_SERVER_PORT, CMTY_SCCACHE_HC_INTERVAL, CMTY_SCCACHE_HC_TIMEOUT, CMTY_SCCACHE_HC_MIN_BAD,
+# CMTY_SCCACHE_STALL.
+set -u
+ulimit -Sn "$(ulimit -Hn)" 2>/dev/null
+port="${SCCACHE_SERVER_PORT:-4230}"
+export SCCACHE_SERVER_PORT="$port"
+sccache="${CMTY_SCCACHE_BIN:-$HOME/.cargo/bin/sccache}"
+interval="${CMTY_SCCACHE_HC_INTERVAL:-30}"
+hc_timeout="${CMTY_SCCACHE_HC_TIMEOUT:-60}"
+min_bad="${CMTY_SCCACHE_HC_MIN_BAD:-10}"
+stall="${CMTY_SCCACHE_STALL:-300}"
+
+answers() { timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; }
+healthy() { answers && timeout "$hc_timeout" "$sccache" --show-stats --stats-format json >/dev/null 2>&1; }
+
+if answers; then
+    # A server outside this unit holds the port (a client auto-started one inside its own scope, as ). Two servers
+    # must never share the cache, and that one dies with its scope: ask it to shut down (it finishes its running requests, up to 10 s),
+    # then take over. Refuse only if it will not go.
+    echo "sccache-serve: a foreign server answers on port $port; asking it to shut down, then taking over." >&2
+    timeout 30 "$sccache" --stop-server >/dev/null 2>&1
+    for _ in $(seq 1 60); do answers || break; sleep 0.5; done
+    if answers; then
+        echo "sccache-serve: the foreign server on port $port did not stop; refusing to start a second one." >&2
+        exit 3
+    fi
+fi
+SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 "$sccache" &
+server_pid=$!
+stop() { kill "$server_pid" 2>/dev/null; wait "$server_pid" 2>/dev/null; exit 0; }
+trap stop TERM INT
+
+for _ in $(seq 1 150); do
+    kill -0 "$server_pid" 2>/dev/null || { echo "sccache-serve: the server exited during startup" >&2; exit 1; }
+    answers && break
+    sleep 0.2
+done
+if ! answers; then echo "sccache-serve: the server did not open port $port in 30 s" >&2; kill "$server_pid" 2>/dev/null; exit 1; fi
+systemd-notify --ready WATCHDOG=1 "--status=serving on port $port (pid $server_pid)"
+
+# The server's private jobserver pool leaks tokens and never refills (0 tokens, one compile at a time); top it up.
+( while kill -0 "$server_pid" 2>/dev/null; do "$(dirname "$0")/sccache-pool-heal" "$server_pid" >&2; sleep 5; done ) &
+cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$server_pid/stat" 2>/dev/null; }
+bad=0; last_ticks=$(cpu_ticks); moved=$SECONDS
+while kill -0 "$server_pid" 2>/dev/null; do
+    sleep "$interval" & wait $!
+    kill -0 "$server_pid" 2>/dev/null || break
+    ticks=$(cpu_ticks)
+    if [ "$ticks" != "$last_ticks" ]; then last_ticks=$ticks; moved=$SECONDS; fi
+    if healthy; then
+        bad=0
+        systemd-notify WATCHDOG=1
+    else
+        bad=$((bad + 1))
+        idle=$((SECONDS - moved))
+        systemd-notify "--status=UNHEALTHY ($bad failed checks, server CPU idle ${idle}s) on port $port"
+        if [ "$bad" -ge "$min_bad" ] && [ "$idle" -ge "$stall" ]; then
+            echo "sccache-serve: health check failed ($bad in a row) and the server used no CPU for ${idle}s: hung; withholding the watchdog ping so systemd restarts the service" >&2
+        else
+            echo "sccache-serve: health check failed ($bad in a row), server CPU idle ${idle}s: slow or busy, not hung; keeping the watchdog alive" >&2
+            systemd-notify WATCHDOG=1
+        fi
+    fi
+done
+wait "$server_pid"; rc=$?
+echo "sccache-serve: the server (pid $server_pid) exited with status $rc; exiting so systemd restarts the service" >&2
+exit $((rc == 0 ? 1 : rc))
