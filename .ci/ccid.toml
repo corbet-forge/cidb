@@ -1,5 +1,5 @@
 schema = 1
-project = "ccmp"
+project = "cidb"
 
 [render]
 render_schema = 3
@@ -8,10 +8,11 @@ render_schema = 3
 [verdict]
 jobs = ["verify", "windows-compile"]
 
-# Formatting, Clippy with warnings denied and the unit tests. The real builds (tests/real_build.rs) need the
-# tools file of a host with the drivers and run by hand.
+# Formatting, Clippy with warnings denied and the unit tests of every member of the workspace. The real builds of ccmp
+# (ccmp/tests/real_build.rs) need the tools file of a host with the drivers and run by hand.
 [checks.test]
 kind = "cargo"
+workspace = true
 
 [jobs.verify]
 scheduler = "forgejo"
@@ -20,10 +21,10 @@ checks = ["test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
-# The executor side (`ccmp test`) runs on Windows: a cross compile of the crate for it, no Windows execution.
+# The executor side of ccmp (`ccmp test`) runs on Windows: a cross compile of the package for it, no Windows execution.
 [checks.windows-compile]
 kind = "commands"
-commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--locked", "--all-targets"]]
+commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--locked", "--all-targets", "-p", "ccmp"]]
 
 [jobs.windows-compile]
 scheduler = "forgejo"
