@@ -1,0 +1,33 @@
+schema = 1
+project = "ccmp"
+
+[render]
+render_schema = 3
+
+# Both jobs below give the verdict of every commit (schema 3 runs only verdict jobs per commit; a workflow holds verdict jobs only)
+[verdict]
+jobs = ["verify", "windows-compile"]
+
+# Formatting, Clippy with warnings denied and the unit tests. The real builds (tests/real_build.rs) need the
+# tools file of a host with the drivers and run by hand.
+[checks.test]
+kind = "cargo"
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# The executor side (`ccmp test`) runs on Windows: a cross compile of the crate for it, no Windows execution.
+[checks.windows-compile]
+kind = "commands"
+commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--locked", "--all-targets"]]
+
+[jobs.windows-compile]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["windows-compile"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
