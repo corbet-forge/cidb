@@ -6,4 +6,10 @@
 
 The build letter of the forge family `cid`: compile and cross-compile, one build environment, one cache budget.
 
-The packages of this letter live in directories of one Cargo workspace; see the table in this file as packages arrive.
+The packages of this letter are the members of one Cargo workspace, each in a directory of its own.
+
+| Package | Kind | What | Where |
+|---|---|---|---|
+| `ccmp` | library and binary | One target table and one tool for compiling and cross-compiling Rust projects | [`ccmp/`](ccmp/README.md) (continued from the former repository `corbet-forge/ccmp`, whose history is part of this one) |
+
+Each package keeps its own licence files in its directory. CI is declared once, in `.ci/ccid.toml`.
