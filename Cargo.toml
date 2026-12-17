@@ -1,0 +1,5 @@
+[workspace]
+resolver = "2"
+members = ["ccmp"]
+# The test fixture is a project of its own that ccmp builds; it is not a member of this workspace.
+exclude = ["ccmp/tests/fixtures/hello"]

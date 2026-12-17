@@ -3,7 +3,7 @@ name = "ccmp"
 version = "0.1.0"
 edition = "2021"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
-repository = "https://git.corbet.ch/corbet-cid/ccmp.git"
+repository = "https://git.corbet.ch/corbet-forge/cidb"
 description = "One target table and one tool for compiling and cross-compiling Rust projects"
 include = ["src/**", "targets.toml", "README.md", "LICENSE", "LICENSES/**", "Cargo.toml"]
 
