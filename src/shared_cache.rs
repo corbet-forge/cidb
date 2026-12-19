@@ -449,9 +449,26 @@ mod tests {
             ..Check::default()
         }
     }
+    /// The test's own `PATH`: the tool directory, then one directory holding only links to the
+    /// host's `git` (the source snapshot needs it) and `sh` (a check runs it). The key lists every
+    /// `PATH` directory, so the host's real ones, which other programs change at any time, must
+    /// never be on it.
     fn environment(tools: &Path) -> Environment {
-        let mut paths = vec![tools.to_path_buf()];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        static SUPPORT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let support = SUPPORT.get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            for name in ["git", "sh"] {
+                let host = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .map(|entry| entry.join(name))
+                    .find(|candidate| candidate.is_file())
+                    .unwrap_or_else(|| panic!("{name} on the host PATH"))
+                    .canonicalize()
+                    .unwrap();
+                std::os::unix::fs::symlink(host, directory.path().join(name)).unwrap();
+            }
+            directory
+        });
+        let paths = [tools.to_path_buf(), support.path().to_path_buf()];
         let mut env = Environment::new();
         env.insert("PATH".into(), std::env::join_paths(paths).unwrap());
         env
