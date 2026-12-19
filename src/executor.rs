@@ -545,8 +545,9 @@ fn kind_probes(check: &Check) -> Vec<Vec<String>> {
 /// too (one that adds flags or picks another compiler), so it is keyed as well rather than trusted
 /// to be transparent. The value itself (flags included) stays keyed verbatim as semantic
 /// environment. Keying the whole value as one program name looked on PATH for a file called
-/// `sccache-corbet cc` and kept every cargo check of the runner uncached.
-fn selector_programs(selector: &str) -> Vec<&str> {
+/// `sccache-corbet cc` and kept every cargo check of the runner uncached. Public so that ccid's verdict key splits a
+/// selector by this same rule (it keys the compiler, the last program).
+pub fn selector_programs(selector: &str) -> Vec<&str> {
     let words: Vec<&str> = selector
         .split_whitespace()
         .filter(|word| !word.starts_with('-'))
