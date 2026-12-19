@@ -594,6 +594,15 @@ const PLUMBING: &[&str] = &[
     // The runner host's jobserver FIFO (ccid `CCID_JOBSERVER`): the task's ccid points its compilers at the host's one token
     // pool. It names a machine, not the check, so it is forwarded and never keyed.
     "CCID_JOBSERVER",
+    // How a dependency fetch reaches its sources. A runner slot hands the job its own git configuration
+    // (`GIT_CONFIG_SYSTEM`), which routes the forge's addresses to a local read-only copy, and `ccid job-run` sets
+    // `CARGO_NET_GIT_FETCH_WITH_CLI` so cargo fetches with git, which reads that configuration (cargo's own git client
+    // does not). They name a machine's file and a fetch method, not the check: forwarded, never keyed. `GIT_CONFIG_GLOBAL`
+    // is not forwarded (no runner needs it, and a global git configuration can carry credential helpers); a check that
+    // needs it declares it in `cache_env`. The `GIT_CONFIG_COUNT` pairs stay limited to `url.*.insteadOf`
+    // (`forward_instead_of`): a pair can carry a credential helper or an extra header.
+    "CARGO_NET_GIT_FETCH_WITH_CLI",
+    "GIT_CONFIG_SYSTEM",
 ];
 
 /// Name prefixes and exact names of inherited variables that vary per run, name
@@ -1395,6 +1404,101 @@ mod tests {
                 "{kind}: another runner's settings key the same"
             );
         }
+    }
+
+    #[test]
+    fn what_a_dependency_fetch_needs_is_forwarded_and_never_keyed() {
+        for kind in ["commands", "cargo", "nix", "javascript"] {
+            let check = Check {
+                kind: kind.into(),
+                ..Check::default()
+            };
+            let env_for = |config: &str| {
+                Environment::from([
+                    ("CARGO_NET_GIT_FETCH_WITH_CLI".into(), "true".into()),
+                    ("GIT_CONFIG_SYSTEM".into(), config.into()),
+                    (
+                        "GIT_CONFIG_GLOBAL".into(),
+                        "/home/user/.gitconfig-credentials".into(),
+                    ),
+                    ("GIT_CONFIG_COUNT".into(), "1".into()),
+                    (
+                        "GIT_CONFIG_KEY_0".into(),
+                        "url.https://forge.invalid/.insteadOf".into(),
+                    ),
+                    (
+                        "GIT_CONFIG_VALUE_0".into(),
+                        "https://mirror.invalid/".into(),
+                    ),
+                ])
+            };
+            let (a, b) = (
+                env_for("/run/ci/slot-1/gitconfig"),
+                env_for("/run/ci/slot-2/gitconfig"),
+            );
+            let forwarded = execution_environment(&check, &a);
+            for (name, expected) in [
+                ("CARGO_NET_GIT_FETCH_WITH_CLI", "true"),
+                ("GIT_CONFIG_SYSTEM", "/run/ci/slot-1/gitconfig"),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "url.https://forge.invalid/.insteadOf"),
+                ("GIT_CONFIG_VALUE_0", "https://mirror.invalid/"),
+            ] {
+                assert_eq!(
+                    value(&forwarded, name).as_deref(),
+                    Some(expected),
+                    "{kind}: {name}"
+                );
+            }
+            assert!(
+                value(&forwarded, "GIT_CONFIG_GLOBAL").is_none(),
+                "{kind}: a global git configuration can carry credential helpers"
+            );
+            assert_eq!(
+                semantic_environment(&check, &a),
+                semantic_environment(&check, &b),
+                "{kind}: another slot's git configuration keys the same"
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_that_declares_the_global_git_configuration_gets_it_keyed() {
+        let check = Check {
+            kind: "cargo".into(),
+            cache_env: vec!["GIT_CONFIG_GLOBAL".into()],
+            ..Check::default()
+        };
+        let env =
+            Environment::from([("GIT_CONFIG_GLOBAL".into(), "/etc/declared-gitconfig".into())]);
+        assert_eq!(
+            value(&execution_environment(&check, &env), "GIT_CONFIG_GLOBAL").as_deref(),
+            Some("/etc/declared-gitconfig")
+        );
+        assert_eq!(
+            semantic_environment(&check, &env).get("GIT_CONFIG_GLOBAL"),
+            Some(&Some("/etc/declared-gitconfig".into()))
+        );
+    }
+
+    #[test]
+    fn an_undeclared_unrelated_variable_still_does_not_reach_a_cargo_check() {
+        let check = Check {
+            kind: "cargo".into(),
+            ..Check::default()
+        };
+        let env = Environment::from([
+            ("CARGO_NET_GIT_FETCH_WITH_CLI".into(), "true".into()),
+            ("SOME_UNRELATED_SETTING".into(), "1".into()),
+            ("FORGE_TOKEN".into(), "secret".into()),
+        ]);
+        let forwarded = execution_environment(&check, &env);
+        assert_eq!(
+            value(&forwarded, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
+            Some("true")
+        );
+        assert!(value(&forwarded, "SOME_UNRELATED_SETTING").is_none());
+        assert!(value(&forwarded, "FORGE_TOKEN").is_none());
     }
 
     #[test]
