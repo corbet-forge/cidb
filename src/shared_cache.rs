@@ -449,23 +449,27 @@ mod tests {
             ..Check::default()
         }
     }
-    /// The test's own `PATH`: the tool directory, then one directory holding only links to the
-    /// host's `git` (the source snapshot needs it) and `sh` (a check runs it). The key lists every
+    /// The test's own `PATH`: the tool directory, then one support directory. The key lists every
     /// `PATH` directory, so the host's real ones, which other programs change at any time, must
-    /// never be on it.
+    /// never be on it. The support directory holds:
+    /// - `git`, a link to the git on the test process's `PATH` (the source snapshot runs it);
+    /// - `sh`, a small script of its own that hands over to `/bin/sh`. A check names `sh`, so the
+    ///   key digests it as a tool; a link into a Nix store would make the key ask `nix-store` for
+    ///   its closure, and no `nix-store` is on this `PATH`.
     fn environment(tools: &Path) -> Environment {
+        use std::os::unix::fs::PermissionsExt;
         static SUPPORT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let support = SUPPORT.get_or_init(|| {
             let directory = tempfile::tempdir().unwrap();
-            for name in ["git", "sh"] {
-                let host = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                    .map(|entry| entry.join(name))
-                    .find(|candidate| candidate.is_file())
-                    .unwrap_or_else(|| panic!("{name} on the host PATH"))
-                    .canonicalize()
-                    .unwrap();
-                std::os::unix::fs::symlink(host, directory.path().join(name)).unwrap();
-            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let git = std::env::split_paths(&path)
+                .map(|entry| entry.join("git"))
+                .find(|candidate| candidate.is_file())
+                .expect("git is not on the test process's PATH; the key tests need it for the source snapshot");
+            std::os::unix::fs::symlink(&git, directory.path().join("git")).unwrap();
+            let sh = directory.path().join("sh");
+            fs::write(&sh, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+            fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
             directory
         });
         let paths = [tools.to_path_buf(), support.path().to_path_buf()];
