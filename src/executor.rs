@@ -539,6 +539,25 @@ fn kind_probes(check: &Check) -> Vec<Vec<String>> {
     }
 }
 
+/// The programs a `CC`/`CXX` value runs, in order: launchers first, the compiler last. The value may
+/// be a whole command line (`sccache-corbet cc`, `cc -m32`); its programs are its words that are not
+/// flags. Each is identified by its bytes: the compiler's change the output, and a launcher could
+/// too (one that adds flags or picks another compiler), so it is keyed as well rather than trusted
+/// to be transparent. The value itself (flags included) stays keyed verbatim as semantic
+/// environment. Keying the whole value as one program name looked on PATH for a file called
+/// `sccache-corbet cc` and kept every cargo check of the runner uncached.
+fn selector_programs(selector: &str) -> Vec<&str> {
+    let words: Vec<&str> = selector
+        .split_whitespace()
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    if words.is_empty() {
+        vec![selector]
+    } else {
+        words
+    }
+}
+
 /// Identity is per check: selecting a commit-sensitive build must not invalidate
 /// a content-only test. Probe each distinct tool only once across the selection.
 fn tool_identity(
@@ -677,8 +696,13 @@ fn tool_identity(
             tools.insert("test-runner".into(), "cargo-nextest".into());
         }
         for (role, variable) in [("c-compiler", "CC"), ("cxx-compiler", "CXX")] {
-            if let Some(name) = value(environment, variable) {
-                tools.insert(role.into(), name);
+            if let Some(selector) = value(environment, variable) {
+                let programs = selector_programs(&selector);
+                let (compiler, launchers) = programs.split_last().expect("at least one program");
+                tools.insert(role.into(), (*compiler).to_owned());
+                for (index, launcher) in launchers.iter().enumerate() {
+                    tools.insert(format!("{role}-launcher-{index}"), (*launcher).to_owned());
+                }
             }
         }
         if value(environment, "CI_LINKER").as_deref() == Some("mold") {
@@ -1258,14 +1282,12 @@ mod tests {
         );
     }
 
-    /// A cargo check on a mutable (rustup-shaped) toolchain gets an identity instead of a bypass, and
-    /// that identity follows `rustc -vV` and `cargo -vV`.
+    /// A rustup-shaped toolchain: a sysroot with a driver library, and a PATH that holds nothing but
+    /// `rustc` and `cargo` drivers printing the version reports [`write_versions`] sets.
     #[cfg(unix)]
-    #[test]
-    fn a_cargo_check_on_a_mutable_toolchain_is_keyed_by_both_version_reports() {
+    fn mutable_toolchain(directory: &Path) -> (PathBuf, PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().unwrap();
-        let sysroot = directory.path().join("stable-x86_64-unknown-linux-gnu");
+        let sysroot = directory.join("stable-x86_64-unknown-linux-gnu");
         for (file, content) in [
             ("bin/rustc", "rustc"),
             ("lib/librustc_driver-0123abcd.so", "the compiler"),
@@ -1278,9 +1300,9 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, content).unwrap();
         }
-        let bin = directory.path().join("path");
+        let bin = directory.join("path");
         fs::create_dir_all(&bin).unwrap();
-        let versions = directory.path().join("versions");
+        let versions = directory.join("versions");
         fs::create_dir_all(&versions).unwrap();
         // Prints a file with shell builtins only: the PATH holds nothing but these two drivers.
         const SHOW: &str = r#"show() { while IFS= read -r line || [ -n "$line" ]; do echo "$line"; done < "$1"; }"#;
@@ -1302,11 +1324,24 @@ mod tests {
             fs::write(&path, script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let write = |rustc: &str, cargo: &str| {
-            fs::write(versions.join("rustc"), rustc).unwrap();
-            fs::write(versions.join("cargo--vV"), cargo).unwrap();
-            fs::write(versions.join("cargo---version"), "cargo 1.99.0").unwrap();
-        };
+        (sysroot, bin, versions)
+    }
+
+    #[cfg(unix)]
+    fn write_versions(versions: &Path, rustc: &str, cargo: &str) {
+        fs::write(versions.join("rustc"), rustc).unwrap();
+        fs::write(versions.join("cargo--vV"), cargo).unwrap();
+        fs::write(versions.join("cargo---version"), "cargo 1.99.0").unwrap();
+    }
+
+    /// A cargo check on a mutable (rustup-shaped) toolchain gets an identity instead of a bypass, and
+    /// that identity follows `rustc -vV` and `cargo -vV`.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_check_on_a_mutable_toolchain_is_keyed_by_both_version_reports() {
+        let directory = tempfile::tempdir().unwrap();
+        let (sysroot, bin, versions) = mutable_toolchain(directory.path());
+        let write = |rustc: &str, cargo: &str| write_versions(&versions, rustc, cargo);
         let check: Check = toml::from_str("kind = 'cargo'").unwrap();
         let mut environment = Environment::new();
         environment.insert("PATH".into(), bin.as_os_str().to_owned());
@@ -1345,6 +1380,81 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(reason.contains("no compiler driver library"), "{reason}");
+    }
+
+    /// The runner's shape (read on the runner 2026-12-19): `CC = "sccache-corbet cc"`, `CXX =
+    /// "sccache-corbet c++"`, `RUSTC_WRAPPER = kache-corbet`, `KACHE_FALLBACK = sccache-corbet`, every
+    /// program on the job's PATH by its bare name. The release of that day bypassed every cargo check
+    /// of the runner with "Missing cache tool: sccache-corbet cc": the whole value was looked up as one
+    /// program. Now the launcher, the compiler and the wrapper are each identified by their bytes;
+    /// one that is missing bypasses the check with a plain reason instead of failing it.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_in_cc_and_a_rustc_wrapper_are_identified_like_the_compiler() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_sysroot, bin, versions) = mutable_toolchain(directory.path());
+        write_versions(
+            &versions,
+            "rustc 1.99.0 (aaaa 2026-11-01)\ncommit-hash: aaaa",
+            "cargo 1.99.0\ncommit-hash: cccc",
+        );
+        for name in ["cc", "c++", "sccache-corbet", "kache-corbet"] {
+            fs::write(bin.join(name), format!("{name} one")).unwrap();
+        }
+        let check: Check = toml::from_str("kind = 'cargo'").unwrap();
+        let mut environment = Environment::new();
+        environment.insert("PATH".into(), bin.as_os_str().to_owned());
+        environment.insert("CC".into(), "sccache-corbet cc".into());
+        environment.insert("CXX".into(), "sccache-corbet c++".into());
+        environment.insert("RUSTC_WRAPPER".into(), "kache-corbet".into());
+        environment.insert("KACHE_FALLBACK".into(), "sccache-corbet".into());
+        let attempt = |environment: &Environment| {
+            let runner = Runner::new(
+                directory.path().into(),
+                environment.clone(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            tool_identity(
+                &runner,
+                &check,
+                environment,
+                std::env::current_exe().unwrap().to_str().unwrap(),
+                "revision",
+                &mut BTreeMap::new(),
+            )
+            .map_err(|error| error.to_string())
+        };
+        let original = attempt(&environment).expect("the runner's shape has an identity");
+        assert_eq!(attempt(&environment).unwrap(), original);
+        // Each program's bytes are keyed: the compiler, the launcher in front of it, the wrapper.
+        for name in ["cc", "c++", "sccache-corbet", "kache-corbet"] {
+            fs::write(bin.join(name), format!("{name} two")).unwrap();
+            assert_ne!(attempt(&environment).unwrap(), original, "{name} is keyed");
+            fs::write(bin.join(name), format!("{name} one")).unwrap();
+        }
+        assert_eq!(attempt(&environment).unwrap(), original);
+        // The value itself stays keyed: the same programs with a flag are another identity.
+        let mut flagged = environment.clone();
+        flagged.insert("CC".into(), "sccache-corbet cc -m32".into());
+        assert_ne!(attempt(&flagged).unwrap(), original);
+        // A launcher or wrapper that is not on PATH: no identity, with a plain reason (the caller
+        // turns it into "tool identity is not cacheable: ..." and runs the check uncached).
+        for (name, expected) in [
+            ("sccache-corbet", "Missing cache tool: sccache-corbet"),
+            ("kache-corbet", "Missing cache tool: kache-corbet"),
+        ] {
+            fs::remove_file(bin.join(name)).unwrap();
+            assert_eq!(attempt(&environment).unwrap_err(), expected);
+            fs::write(bin.join(name), format!("{name} one")).unwrap();
+        }
+        assert_eq!(attempt(&environment).unwrap(), original);
+        assert_eq!(
+            selector_programs("sccache-corbet cc"),
+            ["sccache-corbet", "cc"]
+        );
+        assert_eq!(selector_programs("ccache clang -m32"), ["ccache", "clang"]);
+        assert_eq!(selector_programs("/usr/bin/cc"), ["/usr/bin/cc"]);
     }
 
     /// The checks of one run share the version reports: each probe runs once per run, a failed one
