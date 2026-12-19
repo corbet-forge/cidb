@@ -158,6 +158,7 @@ pub fn execute(request: &Request) -> Result<()> {
         .ok_or_else(|| failure("Cache deadline overflow"))?;
     let mut measurements = Vec::new();
     let mut bypassed = Vec::new();
+    let mut probe_results = BTreeMap::new();
     for name in &request.selected {
         let mut one = request.clone();
         one.selected = vec![name.clone()];
@@ -170,7 +171,7 @@ pub fn execute(request: &Request) -> Result<()> {
             remaining.as_secs().max(1).to_string().into(),
         );
         let mut prepared = None;
-        let reason = cache_bypass_reason(&one, &mut prepared);
+        let reason = cache_bypass_reason(&one, &mut prepared, &mut probe_results);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(failure("Check deadline exceeded"));
@@ -310,7 +311,14 @@ fn supported_moon(version: &str) -> bool {
 
 /// Cache availability is a preflight decision, never a reason to skip product
 /// checks or to replay an already-started computation after an error.
-fn cache_bypass_reason(request: &Request, prepared: &mut Option<CachePreflight>) -> Option<String> {
+/// `probe_results` holds the toolchain version reports already read in this run: every check of
+/// one `execute` shares them, so each probe runs once per run, not once per check (a commands check
+/// probes every common toolchain on `PATH`, about two seconds on a workstation).
+fn cache_bypass_reason(
+    request: &Request,
+    prepared: &mut Option<CachePreflight>,
+    probe_results: &mut BTreeMap<Vec<String>, String>,
+) -> Option<String> {
     if request.force {
         return Some("uncached execution explicitly requested".into());
     }
@@ -362,7 +370,7 @@ fn cache_bypass_reason(request: &Request, prepared: &mut Option<CachePreflight>)
         &request.environment,
         &request.tool,
         &request.tool_revision,
-        &mut BTreeMap::new(),
+        probe_results,
     ) {
         Ok(identity) => identity,
         Err(error) => return Some(format!("tool identity is not cacheable: {error}")),
@@ -598,13 +606,15 @@ fn tool_identity(
             let probe = argv(probe);
             let reported = match probe_results.get(&probe) {
                 Some(known) => known.clone(),
-                None => {
-                    let fresh = runner
-                        .run(&probe, true)
-                        .unwrap_or_else(|_| "probe failed".to_owned());
-                    probe_results.insert(probe.clone(), fresh.clone());
-                    fresh
-                }
+                // A failure is not remembered: a later check that declares the same probe must
+                // still see it fail (and bypass), not read "probe failed" as a version.
+                None => match runner.run(&probe, true) {
+                    Ok(fresh) => {
+                        probe_results.insert(probe.clone(), fresh.clone());
+                        fresh
+                    }
+                    Err(_) => "probe failed".to_owned(),
+                },
             };
             parts.push(format!("{}: {reported}", serde_json::to_string(&probe)?));
         }
@@ -1193,8 +1203,11 @@ mod tests {
         // purity: the first remaining reason is the missing storage.
         for kind in ["commands", "nix"] {
             let check: Check = toml::from_str(&format!("kind = '{kind}'")).unwrap();
-            let reason =
-                cache_bypass_reason(&request(check, Environment::new(), repo.path()), &mut None);
+            let reason = cache_bypass_reason(
+                &request(check, Environment::new(), repo.path()),
+                &mut None,
+                &mut BTreeMap::new(),
+            );
             assert_eq!(
                 reason.as_deref(),
                 Some("CCID_RESULT_CACHE is not provisioned")
@@ -1205,10 +1218,15 @@ mod tests {
         let reason = cache_bypass_reason(
             &request(volatile, Environment::new(), repo.path()),
             &mut None,
+            &mut BTreeMap::new(),
         );
         assert!(reason.unwrap().contains("cache_pure = false"));
         let off: Check = toml::from_str("kind = 'commands'\ncache = false").unwrap();
-        let reason = cache_bypass_reason(&request(off, Environment::new(), repo.path()), &mut None);
+        let reason = cache_bypass_reason(
+            &request(off, Environment::new(), repo.path()),
+            &mut None,
+            &mut BTreeMap::new(),
+        );
         assert_eq!(
             reason.as_deref(),
             Some("check is explicitly not result-cacheable")
@@ -1228,8 +1246,12 @@ mod tests {
             storage.path().as_os_str().to_owned(),
         );
         environment.insert("PATH".into(), std::env::var_os("PATH").unwrap());
-        let reason =
-            cache_bypass_reason(&request(check, environment, repo.path()), &mut None).unwrap();
+        let reason = cache_bypass_reason(
+            &request(check, environment, repo.path()),
+            &mut None,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
         assert!(
             reason.starts_with("tool identity is not cacheable"),
             "{reason}"
@@ -1323,6 +1345,58 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(reason.contains("no compiler driver library"), "{reason}");
+    }
+
+    /// The checks of one run share the version reports: each probe runs once per run, a failed one
+    /// is not remembered, and a check of another kind still sees its declared probe fail.
+    #[cfg(unix)]
+    #[test]
+    fn the_checks_of_one_run_probe_each_toolchain_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let bin = directory.path().join("path");
+        fs::create_dir_all(&bin).unwrap();
+        let calls = directory.path().join("calls");
+        // `go version` succeeds and counts its runs; `git --version` always fails.
+        for (name, body) in [
+            ("go", format!("echo run >> {}\necho go1.0", calls.display())),
+            ("git", "exit 3".to_owned()),
+        ] {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut environment = Environment::new();
+        environment.insert("PATH".into(), bin.as_os_str().to_owned());
+        let runner = Runner::new(
+            directory.path().into(),
+            environment.clone(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tool = std::env::current_exe().unwrap();
+        let tool = tool.to_str().unwrap();
+        let mut shared = BTreeMap::new();
+        for command in ["go", "git"] {
+            let check: Check =
+                toml::from_str(&format!("kind = 'commands'\ncommands = [['{command}']]")).unwrap();
+            tool_identity(&runner, &check, &environment, tool, "revision", &mut shared).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert!(!shared.contains_key(&argv(&["git", "--version"])));
+        let declared = Check {
+            cache_tools: vec![argv(&["git", "--version"])],
+            ..toml::from_str("kind = 'commands'\ncommands = [['go']]").unwrap()
+        };
+        assert!(tool_identity(
+            &runner,
+            &declared,
+            &environment,
+            tool,
+            "revision",
+            &mut shared
+        )
+        .is_err());
     }
 
     #[test]
