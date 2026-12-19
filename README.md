@@ -49,7 +49,21 @@ features, packages, flags, toolchain), the semantic environment (compiler flags,
 target, linker, locale, `cache_env`), the platform, and the tool identity:
 executables and Nix runtime closures, the version probes of the check kind
 (`rustc -vV`, `cargo --version`, `node`, the package manager, `nix`), the cargo
-configuration the runner supplies through `CARGO_HOME`, and, for a `commands`
+configuration the runner supplies through `CARGO_HOME`, for a `cargo` check on
+a mutable toolchain (rustup or system, a sysroot outside `/nix/store`) also
+`rustc -vV`, `cargo -vV`, the toolchain name, the installed components and
+targets, the content of the compiler driver library and a digest of the listing of
+the toolchain's own files (all of `lib/rustlib`, the compiler's libraries in
+`lib/`, the toolchain's programs in `bin/`; never the rest of a shared prefix
+such as `/usr`) with path, size, modification time and link target, so that any
+change of the toolchain changes the key and an unreadable part runs the check
+uncached with the reason. The modification times are kept on purpose: runners
+that share one toolchain installation share its keys, while two separate
+installations of the same release do not; a wrong hit is a false green, a
+missed share costs one run. Known limit: a standard-library file changed in
+place at the same size and modification time (a standard library, `libLLVM`, a
+codegen backend), while both version reports and the driver library stay the
+same, keeps the key. And, for a `commands`
 check without `cache_tools`, the executables it names plus the directories on
 `PATH` (store paths for Nix, a listing digest of name, size and link target for mutable directories) and the reported versions of the common toolchains found on `PATH` (`rustc`, `cargo`, `node`, `npm`, `pnpm`, `bun`, `deno`, `python3`, `uv`, `go`, `git`, `nix`), which shims and proxies hide from a listing. Every cached run prints a `cache-key` event with the digest of each key component and a short digest per environment variable (never a value): when an unchanged check misses, compare two runs' events to see which input moved. No path,
 URL, commit, branch or run number is part of the key.

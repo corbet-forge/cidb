@@ -435,6 +435,239 @@ fn directory_listing_digest(directory: &Path) -> Result<String> {
     ))
 }
 
+/// Identity of a Rust toolchain whose sysroot is NOT an immutable store path (a rustup or system
+/// toolchain, as on the CI runners), so that its checks can still use the result cache. Two
+/// compilers share it only if all of these agree:
+/// - the toolchain's name (the sysroot's directory name, for example `stable-x86_64-unknown-linux-gnu`);
+/// - the components rustup recorded (`lib/rustlib/components`) and the installed targets (each
+///   `lib/rustlib/<target>/lib`), listed explicitly so that a target or component added later
+///   changes the identity;
+/// - the listing of the toolchain's own files (`toolchain_listing`): every entry's relative path,
+///   kind, size and modification time, and each link's target;
+/// - the content of the compiler driver library (`lib/librustc_driver-*.so`, `.dylib` or `.dll`)
+///   and of `bin/rustc`.
+///
+/// The caller adds `rustc -vV` and `cargo -vV`. Anything unreadable is an error, so the check runs
+/// uncached and says why.
+pub fn measure_sysroot(sysroot: &Path) -> Result<String> {
+    let name = sysroot
+        .file_name()
+        .ok_or_else(|| failure("toolchain sysroot has no name"))?
+        .to_string_lossy()
+        .into_owned();
+    let rustlib = sysroot.join("lib/rustlib");
+    let components = match fs::read_to_string(rustlib.join("components")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "(no component record)".into()
+        }
+        Err(error) => {
+            return Err(failure(format!(
+                "toolchain component record unreadable: {error}"
+            )))
+        }
+    };
+    let mut targets = Vec::new();
+    for entry in fs::read_dir(&rustlib)
+        .map_err(|error| failure(format!("toolchain target directory unreadable: {error}")))?
+    {
+        let entry = entry?;
+        if entry.path().join("lib").is_dir() {
+            targets.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    targets.sort();
+    let mut listing = Vec::new();
+    toolchain_listing(sysroot, &mut listing)
+        .map_err(|error| failure(format!("toolchain sysroot listing unreadable: {error}")))?;
+    listing.sort();
+    let mut drivers = Vec::new();
+    for entry in fs::read_dir(sysroot.join("lib"))? {
+        let path = entry?.path();
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        if file.starts_with("librustc_driver-") || file.starts_with("rustc_driver-") {
+            drivers.push(format!("{file} {}", file_digest(&path)?));
+        }
+    }
+    for entry in fs::read_dir(sysroot.join("bin"))? {
+        let path = entry?.path();
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        if file.starts_with("rustc_driver-") && file.ends_with(".dll") {
+            drivers.push(format!("{file} {}", file_digest(&path)?));
+        }
+    }
+    if drivers.is_empty() {
+        return Err(failure("toolchain sysroot has no compiler driver library"));
+    }
+    drivers.sort();
+    let rustc = ["bin/rustc", "bin/rustc.exe"]
+        .iter()
+        .map(|file| sysroot.join(file))
+        .find(|path| path.is_file())
+        .ok_or_else(|| failure("toolchain sysroot has no bin/rustc"))?;
+    let parts = [
+        format!("toolchain {name}"),
+        format!("components {components}"),
+        format!("targets {}", targets.join(" ")),
+        format!(
+            "listing {:x}",
+            Sha256::digest(listing.join("\n").as_bytes())
+        ),
+        format!("drivers {}", drivers.join(" ")),
+        format!("rustc {}", file_digest(&rustc)?),
+    ];
+    Ok(format!("{:x}", Sha256::digest(parts.join("\n").as_bytes())))
+}
+
+/// The toolchain's own files, never the rest of a shared prefix: a distribution's toolchain has the
+/// sysroot `/usr`, and walking all of it would cost every check and change with any package update.
+/// Listed: all of `lib/rustlib`, the entries of `lib/` that are the compiler's libraries, and the
+/// entries of `bin/` that are the toolchain's programs.
+/// Prefixes are narrow on purpose (`libstd-`, not `libstd`, which would take in GCC's `libstdc++`),
+/// and cargo's programs are named exactly (third-party `cargo-*` subcommands also live in `/usr/bin`).
+const TOOLCHAIN_LIBRARIES: &[&str] = &["librustc", "libLLVM", "libstd-", "rustc_driver"];
+const TOOLCHAIN_PROGRAMS: &[&str] = &["rustc", "rustdoc", "clippy-driver", "rustfmt", "rust-"];
+const CARGO_PROGRAMS: &[&str] = &["cargo", "cargo-clippy", "cargo-fmt"];
+
+fn toolchain_program(name: &str) -> bool {
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    CARGO_PROGRAMS.contains(&stem)
+        || TOOLCHAIN_PROGRAMS
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn toolchain_listing(sysroot: &Path, listing: &mut Vec<String>) -> Result<()> {
+    sysroot_listing(sysroot, &sysroot.join("lib/rustlib"), listing, &|_| true)?;
+    let library = |name: &str| {
+        TOOLCHAIN_LIBRARIES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    let program = |name: &str| toolchain_program(name);
+    for (directory, keep) in [
+        ("lib", &library as &dyn Fn(&str) -> bool),
+        ("bin", &program as &dyn Fn(&str) -> bool),
+    ] {
+        let directory = sysroot.join(directory);
+        if directory.is_dir() {
+            sysroot_listing(sysroot, &directory, listing, keep)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`measure_sysroot`] once per process and toolchain installation: every cached check of a run asks,
+/// and measuring costs a few hundred milliseconds (most of it the driver library's digest). The
+/// memory is keyed on the sysroot and on a cheap signature of the files an installation or update
+/// replaces (size, modification time and inode of `lib/rustlib`, its component record and channel
+/// manifest, `bin/rustc` and the driver library), so that a long-lived process measures again after
+/// an update.
+pub fn sysroot_identity(sysroot: &Path) -> Result<String> {
+    use std::sync::{Mutex, OnceLock};
+    static KNOWN: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+    let key = sysroot_signature(sysroot)?;
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(identity) = known
+        .lock()
+        .map_err(|_| failure("toolchain identity memory poisoned"))?
+        .get(&key)
+    {
+        return Ok(identity.clone());
+    }
+    let identity = measure_sysroot(sysroot)?;
+    known
+        .lock()
+        .map_err(|_| failure("toolchain identity memory poisoned"))?
+        .insert(key, identity.clone());
+    Ok(identity)
+}
+
+fn sysroot_signature(sysroot: &Path) -> Result<String> {
+    let mut paths = vec![
+        sysroot.join("lib/rustlib"),
+        sysroot.join("lib/rustlib/components"),
+        sysroot.join("lib/rustlib/multirust-channel-manifest.toml"),
+        sysroot.join("bin/rustc"),
+        sysroot.join("bin/rustc.exe"),
+    ];
+    for directory in ["lib", "bin"] {
+        if let Ok(entries) = fs::read_dir(sysroot.join(directory)) {
+            for entry in entries {
+                let path = entry?.path();
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("rustc_driver-"))
+                {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths.sort();
+    let mut parts = vec![sysroot.display().to_string()];
+    for path in paths {
+        parts.push(match fs::metadata(&path) {
+            Ok(meta) => {
+                let modified = meta
+                    .modified()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                #[cfg(unix)]
+                let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+                #[cfg(not(unix))]
+                let inode = 0u64;
+                format!(
+                    "{} {} {}.{:09} {inode}",
+                    path.display(),
+                    meta.len(),
+                    modified.as_secs(),
+                    modified.subsec_nanos()
+                )
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                format!("{} absent", path.display())
+            }
+            Err(error) => return Err(error.into()),
+        });
+    }
+    Ok(parts.join("\n"))
+}
+
+fn sysroot_listing(
+    root: &Path,
+    directory: &Path,
+    listing: &mut Vec<String>,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !keep(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let relative = path.strip_prefix(root)?.to_string_lossy().into_owned();
+        let modified = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let stamp = format!("{}.{:09}", modified.as_secs(), modified.subsec_nanos());
+        if meta.is_symlink() {
+            listing.push(format!(
+                "{relative} link {} {stamp}",
+                fs::read_link(&path)?.display()
+            ));
+        } else if meta.is_dir() {
+            listing.push(format!("{relative} directory {stamp}"));
+            sysroot_listing(root, &path, listing, &|_| true)?;
+        } else {
+            listing.push(format!("{relative} file {} {stamp}", meta.len()));
+        }
+    }
+    Ok(())
+}
+
 /// Digest of the cargo configuration the runner supplies through
 /// `CARGO_HOME` (`config.toml` or `config`): target linkers, rustflags,
 /// source replacement. Absent files are distinct from empty ones.
@@ -872,6 +1105,204 @@ pub fn execution_environment(check: &Check, env: &Environment) -> Environment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small rustup-shaped toolchain with fixed modification times, so that two copies are equal.
+    fn fake_sysroot(parent: &Path) -> PathBuf {
+        let sysroot = parent.join("stable-x86_64-unknown-linux-gnu");
+        for (file, content) in [
+            ("bin/rustc", "rustc launcher"),
+            ("bin/cargo", "cargo"),
+            ("lib/librustc_driver-0123abcd.so", "the compiler"),
+            (
+                "lib/rustlib/components",
+                "rustc-x86_64-unknown-linux-gnu\ncargo-x86_64-unknown-linux-gnu\n",
+            ),
+            (
+                "lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd.rlib",
+                "std",
+            ),
+        ] {
+            let path = sysroot.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        }
+        fix_times(&sysroot);
+        sysroot
+    }
+
+    fn fix_times(directory: &Path) {
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                fix_times(&path);
+            }
+            fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+        }
+        fs::File::open(directory)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_mutable_toolchain_is_identified_by_content_not_by_location() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let one = measure_sysroot(&fake_sysroot(a.path())).unwrap();
+        assert_eq!(measure_sysroot(&fake_sysroot(a.path())).unwrap(), one);
+        assert_eq!(measure_sysroot(&fake_sysroot(b.path())).unwrap(), one);
+    }
+
+    #[test]
+    fn every_change_of_a_mutable_toolchain_changes_its_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = fake_sysroot(directory.path());
+        let original = measure_sysroot(&sysroot).unwrap();
+        let changed = |change: &dyn Fn(&Path)| {
+            let directory = tempfile::tempdir().unwrap();
+            let sysroot = fake_sysroot(directory.path());
+            change(&sysroot);
+            fix_times(&sysroot);
+            measure_sysroot(&sysroot).unwrap()
+        };
+        // Another toolchain name with the same files.
+        let renamed = directory.path().join("nightly-x86_64-unknown-linux-gnu");
+        fs::rename(&sysroot, &renamed).unwrap();
+        assert_ne!(measure_sysroot(&renamed).unwrap(), original);
+        // An added component.
+        assert_ne!(
+            changed(&|s| {
+                let record = s.join("lib/rustlib/components");
+                let mut text = fs::read_to_string(&record).unwrap();
+                text.push_str("clippy-preview-x86_64-unknown-linux-gnu\n");
+                fs::write(&record, text).unwrap();
+                fs::write(s.join("bin/cargo-clippy"), "clippy").unwrap();
+            }),
+            original
+        );
+        // An added target.
+        assert_ne!(
+            changed(&|s| {
+                let lib = s.join("lib/rustlib/wasm32-unknown-unknown/lib");
+                fs::create_dir_all(&lib).unwrap();
+                fs::write(lib.join("libstd.rlib"), "wasm std").unwrap();
+            }),
+            original
+        );
+        // One file's size.
+        assert_ne!(
+            changed(&|s| fs::write(
+                s.join("lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd.rlib"),
+                "std2"
+            )
+            .unwrap()),
+            original
+        );
+        // The compiler's content at the same size and time.
+        assert_ne!(
+            changed(
+                &|s| fs::write(s.join("lib/librustc_driver-0123abcd.so"), "the_compiler").unwrap()
+            ),
+            original
+        );
+        // One file's modification time alone.
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = fake_sysroot(directory.path());
+        fs::File::open(sysroot.join("bin/cargo"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_001))
+            .unwrap();
+        assert_ne!(measure_sysroot(&sysroot).unwrap(), original);
+    }
+
+    #[test]
+    fn the_identity_is_measured_once_per_installation_and_again_after_an_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = fake_sysroot(directory.path());
+        let original = sysroot_identity(&sysroot).unwrap();
+        // A change outside the signature is not measured again within the process ...
+        fs::write(sysroot.join("bin/rustfmt"), "fmt").unwrap();
+        fix_times(&sysroot);
+        assert_eq!(sysroot_identity(&sysroot).unwrap(), original);
+        // ... but an update replaces the driver (another file, written now), and that is.
+        let driver = sysroot.join("lib/librustc_driver-0123abcd.so");
+        fs::remove_file(&driver).unwrap();
+        fs::write(&driver, "the next compiler").unwrap();
+        let updated = sysroot_identity(&sysroot).unwrap();
+        assert_eq!(updated, measure_sysroot(&sysroot).unwrap());
+        assert_ne!(updated, original);
+    }
+
+    #[test]
+    fn a_shared_prefix_contributes_only_the_toolchain_files() {
+        // A distribution's toolchain has the sysroot `/usr`: other packages' files there are not
+        // part of the identity, and an unreadable directory of another package does not stop it.
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = fake_sysroot(directory.path());
+        let original = measure_sysroot(&sysroot).unwrap();
+        fs::write(sysroot.join("bin/unrelated-tool"), "x").unwrap();
+        fs::write(sysroot.join("lib/libunrelated.so"), "x").unwrap();
+        fs::write(sysroot.join("lib/libstdc++.so.6"), "gcc").unwrap();
+        fs::write(sysroot.join("bin/cargo-audit"), "a subcommand").unwrap();
+        let share = sysroot.join("share/other/rules.d");
+        fs::create_dir_all(&share).unwrap();
+        fix_times(&sysroot);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&share, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let shared = measure_sysroot(&sysroot);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&share, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(shared.unwrap(), original);
+        // A toolchain program added to bin/ is part of it.
+        fs::write(sysroot.join("bin/rustfmt"), "fmt").unwrap();
+        fix_times(&sysroot);
+        assert_ne!(measure_sysroot(&sysroot).unwrap(), original);
+    }
+
+    #[test]
+    fn an_unreadable_or_incomplete_toolchain_has_no_identity_and_says_why() {
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = fake_sysroot(directory.path());
+        fs::remove_file(sysroot.join("lib/librustc_driver-0123abcd.so")).unwrap();
+        let reason = measure_sysroot(&sysroot).unwrap_err().to_string();
+        assert!(reason.contains("no compiler driver library"), "{reason}");
+
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = fake_sysroot(directory.path());
+        fs::remove_dir_all(sysroot.join("lib/rustlib")).unwrap();
+        let reason = measure_sysroot(&sysroot).unwrap_err().to_string();
+        assert!(reason.contains("target directory unreadable"), "{reason}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().unwrap();
+            let sysroot = fake_sysroot(directory.path());
+            let hidden = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = measure_sysroot(&sysroot);
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+            // Root reads every directory; elsewhere the listing must refuse.
+            if !running_as_root() {
+                let reason = result.unwrap_err().to_string();
+                assert!(reason.contains("sysroot listing unreadable"), "{reason}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self")
+            .map(|m| m.uid() == 0)
+            .unwrap_or(false)
+    }
 
     #[test]
     fn semantic_environment_preserves_present_empty_flags() {

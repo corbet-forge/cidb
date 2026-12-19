@@ -632,7 +632,32 @@ fn tool_identity(
         };
         let sysroot = Path::new(&sysroot).canonicalize()?;
         if !sysroot.starts_with("/nix/store") {
-            return Err(failure("Cached Cargo currently requires an immutable Nix compiler sysroot; use an uncached check for mutable toolchains"));
+            // A mutable toolchain (rustup or system): its store path names nothing, so it is
+            // identified by content (`inputs::sysroot_identity`) and by both drivers' full version
+            // reports. Any part that cannot be read keeps the check uncached, with the reason.
+            let cargo = match check.toolchain.as_deref().unwrap_or("system") {
+                "system" => argv(&["cargo", "-vV"]),
+                toolchain => argv(&["rustup", "run", toolchain, "cargo", "-vV"]),
+            };
+            let rustc = match check.toolchain.as_deref().unwrap_or("system") {
+                "system" => argv(&["rustc", "-vV"]),
+                toolchain => argv(&["rustup", "run", toolchain, "rustc", "-vV"]),
+            };
+            for probe in [rustc, cargo] {
+                let reported = match probe_results.get(&probe) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let fresh = runner.run(&probe, true)?;
+                        probe_results.insert(probe.clone(), fresh.clone());
+                        fresh
+                    }
+                };
+                parts.push(format!("{}: {reported}", serde_json::to_string(&probe)?));
+            }
+            parts.push(format!(
+                "mutable-sysroot: {}",
+                crate::inputs::sysroot_identity(&sysroot)?
+            ));
         }
         tools.insert(
             "compiler-runtime".into(),
@@ -1209,6 +1234,95 @@ mod tests {
             reason.starts_with("tool identity is not cacheable"),
             "{reason}"
         );
+    }
+
+    /// A cargo check on a mutable (rustup-shaped) toolchain gets an identity instead of a bypass, and
+    /// that identity follows `rustc -vV` and `cargo -vV`.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_check_on_a_mutable_toolchain_is_keyed_by_both_version_reports() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = directory.path().join("stable-x86_64-unknown-linux-gnu");
+        for (file, content) in [
+            ("bin/rustc", "rustc"),
+            ("lib/librustc_driver-0123abcd.so", "the compiler"),
+            (
+                "lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd.rlib",
+                "std",
+            ),
+        ] {
+            let path = sysroot.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        }
+        let bin = directory.path().join("path");
+        fs::create_dir_all(&bin).unwrap();
+        let versions = directory.path().join("versions");
+        fs::create_dir_all(&versions).unwrap();
+        // Prints a file with shell builtins only: the PATH holds nothing but these two drivers.
+        const SHOW: &str = r#"show() { while IFS= read -r line || [ -n "$line" ]; do echo "$line"; done < "$1"; }"#;
+        for (name, script) in [
+            (
+                "rustc",
+                format!(
+                    "#!/bin/sh\n{SHOW}\nif [ \"$1\" = --print ]; then echo {}; else show {}/rustc; fi\n",
+                    sysroot.display(),
+                    versions.display()
+                ),
+            ),
+            (
+                "cargo",
+                format!("#!/bin/sh\n{SHOW}\nshow {}/cargo-$1\n", versions.display()),
+            ),
+        ] {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let write = |rustc: &str, cargo: &str| {
+            fs::write(versions.join("rustc"), rustc).unwrap();
+            fs::write(versions.join("cargo--vV"), cargo).unwrap();
+            fs::write(versions.join("cargo---version"), "cargo 1.99.0").unwrap();
+        };
+        let check: Check = toml::from_str("kind = 'cargo'").unwrap();
+        let mut environment = Environment::new();
+        environment.insert("PATH".into(), bin.as_os_str().to_owned());
+        write(
+            "rustc 1.99.0 (aaaa 2026-11-01)\ncommit-hash: aaaa",
+            "cargo 1.99.0\ncommit-hash: cccc",
+        );
+        let original = identity(&check, &environment);
+        assert_eq!(identity(&check, &environment), original);
+        write(
+            "rustc 1.99.0 (bbbb 2026-11-02)\ncommit-hash: bbbb",
+            "cargo 1.99.0\ncommit-hash: cccc",
+        );
+        assert_ne!(identity(&check, &environment), original);
+        write(
+            "rustc 1.99.0 (aaaa 2026-11-01)\ncommit-hash: aaaa",
+            "cargo 1.99.0\ncommit-hash: dddd",
+        );
+        assert_ne!(identity(&check, &environment), original);
+        // A toolchain that cannot be identified keeps the check uncached, with the reason.
+        fs::remove_file(sysroot.join("lib/librustc_driver-0123abcd.so")).unwrap();
+        let runner = Runner::new(
+            directory.path().into(),
+            environment.clone(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let reason = tool_identity(
+            &runner,
+            &check,
+            &environment,
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            "revision",
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(reason.contains("no compiler driver library"), "{reason}");
     }
 
     #[test]
