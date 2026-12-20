@@ -13,3 +13,7 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 | `ccmp` | library and binary | One target table and one tool for compiling and cross-compiling Rust projects | [`ccmp/`](ccmp/README.md) (continued from the former repository `corbet-forge/ccmp`, whose history is part of this one) |
 
 Each package keeps its own licence files in its directory. CI is declared once, in `.ci/ccid.toml`.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception (see `LICENSE` and `LICENSES/`).
