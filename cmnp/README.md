@@ -96,7 +96,7 @@ fails the job.
 
 ## Licence
 
-LGPL-3.0-or-later. The full text is in `LICENSE.md`.
+LGPL-3.0-only WITH LGPL-3.0-linking-exception. The full text is in the letter's `LICENSE` and `LICENSES/` (see the root `REUSE.toml`).
 
 ## Runner notes (from the dotkeeper pilot)
 

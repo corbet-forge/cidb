@@ -2,7 +2,7 @@
 name = "cmnp"
 version = "0.1.0"
 edition = "2021"
-license = "LGPL-3.0-or-later"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 description = "Moon and proto execution behind ccid cached checks"
 repository = "https://git.corbet.ch/corbet-forge/cidb"
 
