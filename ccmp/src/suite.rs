@@ -210,8 +210,7 @@ fn run_start(
         };
         cmd.arg("--version").current_dir(root.dir());
         let started = Instant::now();
-        let out = cmd
-            .output()
+        let out = bundle::output_when_free(&mut cmd)
             .map_err(|e| fail(format!("cannot run {}: {e}", bin.display())))?;
         let text = String::from_utf8_lossy(&out.stdout);
         println!(
@@ -271,8 +270,7 @@ fn run_tests(
         }
         cmd.args(extra);
         let started = Instant::now();
-        let out = cmd
-            .output()
+        let out = bundle::output_when_free(&mut cmd)
             .map_err(|e| fail(format!("cannot run {}: {e}", exe.display())))?;
         let text = format!(
             "{}{}",

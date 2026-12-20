@@ -226,6 +226,27 @@ fn create_private(dir: &Path) -> Result<()> {
         .map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))
 }
 
+/// How often and how far apart a held root lock is tried again (about a second in all): far beyond any fork-to-exec window,
+/// far below the minutes another ccmp holds a root for.
+const CLAIM_TRIES: u32 = 100;
+const CLAIM_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Run `cmd` to its end, trying again while the executable is busy (ETXTBSY): a file this process has just written can still be
+/// open for writing in a child another thread forked and has not exec'd yet (the same window as the root lock's).
+pub(crate) fn output_when_free(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    const ETXTBSY: i32 = 26;
+    let mut tries = 0;
+    loop {
+        match cmd.output() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && tries < CLAIM_TRIES => {
+                tries += 1;
+                std::thread::sleep(CLAIM_PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Root {
     pub fn claim(dir: &Path, keep_target: bool) -> Result<Root> {
         if !dir.has_root() {
@@ -248,16 +269,27 @@ impl Root {
             .write(true)
             .open(&lock_path)
             .map_err(|e| fail(format!("{}: {e}", lock_path.display())))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(fail(format!(
-                    "another ccmp holds {}; refusing to run alongside it",
-                    lock_path.display()
-                )))
-            }
-            Err(TryLockError::Error(e)) => {
-                return Err(fail(format!("{}: {e}", lock_path.display())))
+        // The descriptor is close-on-exec, so no exec'd child ever holds the lock and it dies with this process. Between fork and
+        // exec, though, a child of ANOTHER thread of the same process holds a copy of every descriptor, and flock belongs to the
+        // open file description: a multi-threaded embedder (ccid, a test binary) that re-claims a root it just released can find
+        // it held for those microseconds. So a held lock is tried again for a short while before it counts as another ccmp's.
+        let mut tries = 0;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if tries < CLAIM_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(CLAIM_PAUSE);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(fail(format!(
+                        "another ccmp holds {}; refusing to run alongside it",
+                        lock_path.display()
+                    )))
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(fail(format!("{}: {e}", lock_path.display())))
+                }
             }
         }
         let (marker, src, target) = (dir.join(MARKER), dir.join("src"), dir.join("target"));
@@ -637,6 +669,22 @@ mod tests {
         s.tests[0].cwd = "src".into();
         s.root = "relative".into();
         assert!(s.check().is_err());
+    }
+
+    #[test]
+    fn a_root_held_for_a_moment_is_claimed_once_it_is_free() {
+        // The fork-to-exec window of another thread's child: the lock is held briefly, then let go. The claim waits it out.
+        let dir = temp("brief");
+        let first = Root::claim(&dir, false).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(first);
+        });
+        let second = Root::claim(&dir, false);
+        release.join().unwrap();
+        assert!(second.is_ok(), "{:?}", second.err());
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
