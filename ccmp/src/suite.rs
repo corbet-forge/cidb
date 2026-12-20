@@ -129,14 +129,15 @@ pub struct Report {
 
 /// Run a bundle. `skip` names tests libtest leaves out (exact names); `extra` goes to every executable.
 pub fn run(path: &Path, skip: &[String], extra: &[OsString]) -> Result<Report> {
-    run_with(path, &Table::builtin(), &Tools::from_env()?, skip, extra)
+    run_with(path, &Table::builtin(), Tools::from_env, skip, extra)
 }
 
-/// `run` with the table and tools given (the tests give a fake emulator through them).
+/// `run` with the table and the source of the tools given (the tests give a fake emulator through them). The tools
+/// file is read only for a start-up run: an ordinary test run never depends on it.
 fn run_with(
     path: &Path,
     table: &Table,
-    tools: &Tools,
+    tools: impl FnOnce() -> Result<Tools>,
     skip: &[String],
     extra: &[OsString],
 ) -> Result<Report> {
@@ -146,7 +147,7 @@ fn run_with(
         return run_start(
             &suite,
             path,
-            tools,
+            &tools()?,
             std::env::consts::OS,
             std::env::consts::ARCH,
         );
@@ -422,6 +423,17 @@ mod tests {
         assert!(report.ok, "{report:?}");
         assert_eq!((report.counts.passed, report.counts.failed), (1, 0));
         assert_eq!(report.results[0].code, Some(0));
+        // an ordinary test run never reads the tools file (only a start-up run needs its emulators)
+        if std::env::consts::ARCH == "x86_64" {
+            let unread = run_with(
+                &good,
+                &Table::builtin(),
+                || Err(fail("the tools file was read")),
+                &[],
+                &[],
+            );
+            assert!(unread.unwrap().ok);
+        }
         // the report names the content of a bundle given by a link, not the link
         let link = base.join("latest.tar.gz");
         std::os::unix::fs::symlink(&good, &link).unwrap();
@@ -544,7 +556,7 @@ mod tests {
         assert_eq!(report.results[0].code, Some(0));
         assert_eq!(report.counts, Counts::default());
         // through run_with the row's class comes from the shipped table
-        let report = run_with(&good, &Table::builtin(), &tools, &[], &[]).unwrap();
+        let report = run_with(&good, &Table::builtin(), || Ok(tools.clone()), &[], &[]).unwrap();
         assert!(report.ok, "{report:?}");
         // a binary that exits 1 is a failed start-up run
         let (red, text) = start_bundle(&base, "red", "#!/bin/sh\necho bad\nexit 1\n", true);
