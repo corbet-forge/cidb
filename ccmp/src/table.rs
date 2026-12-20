@@ -70,6 +70,10 @@ pub struct Class {
     pub tested: bool,
     /// The class runs something on the row's executor (so the row names one).
     pub executes: bool,
+    /// A start-up class: it runs each binary of the bundle once with `--version` instead of the test
+    /// executables (through the emulator the tools file names for the row's architecture when needed).
+    #[serde(default)]
+    pub start: bool,
 }
 
 /// One row of the table.
@@ -313,6 +317,13 @@ impl Table {
                 },
             );
         }
+        for (name, class) in &raw.class {
+            if class.start && !class.executes {
+                return Err(fail(format!(
+                    "targets.toml: class `{name}` is a start-up class (start = true), so it must execute (executes = true)"
+                )));
+            }
+        }
         if let Some((alias, _)) = aliases.iter().find(|(alias, _)| rows.contains_key(*alias)) {
             return Err(fail(format!(
                 "targets.toml: alias `{alias}` is also a row id"
@@ -364,6 +375,11 @@ impl Table {
     /// Whether a row's class makes it "tested".
     pub fn tested(&self, row: &Row) -> bool {
         self.class_of(row).tested
+    }
+
+    /// The class of the row of an id (or alias).
+    pub fn class_of_row_id(&self, id: &str) -> Result<&Class> {
+        Ok(self.class_of(self.row(id)?))
     }
 
     /// The executor roles that the given rows need, in the order of first appearance, each once.
@@ -443,6 +459,25 @@ mod tests {
     }
 
     #[test]
+    fn the_linux_arm64_row_is_a_start_up_class() {
+        let t = Table::builtin();
+        let row = t.row("linux-arm64").unwrap();
+        assert_eq!(row.test, "start");
+        assert_eq!(row.executor.as_deref(), Some("linux"));
+        let class = t.class_of_row_id("linux-arm64").unwrap();
+        assert!(class.start && class.executes && !class.tested);
+        assert!(!t.tested(row));
+        assert_eq!(t.executor_roles(["linux-arm64"]).unwrap(), vec!["linux"]);
+        // the other arm64 rows stay `none`, and only linux-arm64 starts up
+        for id in ["macos-arm64", "windows-arm64", "android-arm64"] {
+            assert_eq!(t.row(id).unwrap().test, "none", "{id}");
+            assert!(!t.class_of_row_id(id).unwrap().start, "{id}");
+        }
+        assert!(!t.class_of_row_id("linux-x64").unwrap().start);
+        assert!(t.class_of_row_id("nope-x64").is_err());
+    }
+
+    #[test]
     fn every_row_is_built_by_a_driver_that_fits_its_triple() {
         for row in Table::builtin().rows() {
             let ok = match row.driver {
@@ -508,6 +543,7 @@ mod tests {
             ("[row.linux-x64]\ntriple = \"a-b\"\ndriver = \"cargo\"\ntest = \"native\"\n", "names its executor"),
             ("[row.linux-x64]\ntriple = \"a-b\"\ndriver = \"cargo\"\ntest = \"none\"\nexecutor = \"linux\"\n", "names no executor"),
             ("[row.linux-x64]\ntriple = \"a-b\"\ndriver = \"cargo\"\ntest = \"none\"\ncolour = 1\n", "unknown field"),
+            ("[class.start]\ntested = false\nexecutes = false\nstart = true\n[row.linux-x64]\ntriple = \"a-b\"\ndriver = \"cargo\"\ntest = \"start\"\n", "start-up class"),
             ("[row.linux-x64]\ntriple = \"x86_64-apple-darwin\"\ndriver = \"cargo\"\ntest = \"none\"\nglibc = \"2.39\"\n", "glibc belongs"),
             ("[row.linux-x64]\ntriple = \"x86_64-unknown-linux-gnu\"\ndriver = \"zigbuild\"\ntest = \"none\"\nglibc = \"2.39.1\"\n", "is not <major>.<minor>"),
             ("[row.macos-x64]\ntriple = \"x86_64-apple-darwin\"\ndriver = \"apple\"\ntest = \"none\"\n", "declares min-macos"),

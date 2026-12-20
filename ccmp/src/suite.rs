@@ -4,8 +4,14 @@
 //! directory as `cargo test` would run it (with `CARGO_MANIFEST_DIR` and `CARGO_BIN_EXE_<name>` set, the variables a
 //! test reads at run time), and the result is one report. A failing test fails the run unless the
 //! skip list names it; a run in which nothing passed fails too.
+//!
+//! A bundle whose row's class is a start-up class (`start`, e.g. `linux-arm64`) runs no test executable: each
+//! binary of the bundle runs once with `--version`, through the emulator the tools file names for its
+//! architecture when this host's architecture differs.
 
 use crate::bundle::{self, Root};
+use crate::table::Table;
+use crate::tools::Tools;
 use crate::{fail, Result};
 use serde::Serialize;
 use std::ffi::OsString;
@@ -123,11 +129,128 @@ pub struct Report {
 
 /// Run a bundle. `skip` names tests libtest leaves out (exact names); `extra` goes to every executable.
 pub fn run(path: &Path, skip: &[String], extra: &[OsString]) -> Result<Report> {
+    run_with(path, &Table::builtin(), &Tools::from_env()?, skip, extra)
+}
+
+/// `run` with the table and tools given (the tests give a fake emulator through them).
+fn run_with(
+    path: &Path,
+    table: &Table,
+    tools: &Tools,
+    skip: &[String],
+    extra: &[OsString],
+) -> Result<Report> {
     let suite = bundle::read_suite(path)?;
+    // the row's class decides what a run does; a row the table does not know is refused
+    if table.class_of_row_id(&suite.row)?.start {
+        return run_start(
+            &suite,
+            path,
+            tools,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        );
+    }
+    run_tests(&suite, path, skip, extra)
+}
+
+/// A start-up run: every binary of the bundle, once each, with `--version` — through the emulator the tools file
+/// names for the bundle's architecture when this host's differs. No libtest counts: `ok` is at least one binary,
+/// every exit code 0, and every stdout non-empty.
+fn run_start(
+    suite: &bundle::Suite,
+    path: &Path,
+    tools: &Tools,
+    host_os: &str,
+    host_arch: &str,
+) -> Result<Report> {
+    let Some((os, arch)) = os_arch(&suite.triple) else {
+        return Err(fail(format!(
+            "this version of ccmp runs no start-up bundle of {}",
+            suite.triple
+        )));
+    };
+    if os != host_os {
+        return Err(fail(format!(
+            "a bundle of {} runs on {os} {arch}, this host is {host_os} {host_arch}",
+            suite.triple
+        )));
+    }
+    let emulator = if arch == host_arch {
+        None
+    } else {
+        Some(tools.emulator(arch).ok_or_else(|| {
+            fail(format!(
+                "a start-up run of {} on {host_arch} needs an emulator for {arch} in the tools file",
+                suite.triple
+            ))
+        })?)
+    };
+    let bundle_sha256 = bundle::sha256_file(path)?;
+    let root = Root::claim(Path::new(&suite.root), false)?;
+    bundle::unpack(path, suite, &root)?;
+    if suite.bins.is_empty() {
+        println!("==== {}: no binaries to start", suite.row);
+    }
+    let mut results = Vec::new();
+    let mut ok = !suite.bins.is_empty();
+    for (name, rel) in &suite.bins {
+        let bin = root.dir().join(rel);
+        let mut cmd = match &emulator {
+            Some((qemu, sysroot)) => {
+                let mut c = Command::new(qemu);
+                if let Some(sysroot) = sysroot {
+                    c.arg("-L").arg(sysroot);
+                }
+                c.arg(&bin);
+                c
+            }
+            None => Command::new(&bin),
+        };
+        cmd.arg("--version").current_dir(root.dir());
+        let started = Instant::now();
+        let out = cmd
+            .output()
+            .map_err(|e| fail(format!("cannot run {}: {e}", bin.display())))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        println!(
+            "==== {name} --version (exit {:?})\n{}",
+            out.status.code(),
+            text.trim_end()
+        );
+        ok = ok && out.status.code() == Some(0) && !out.stdout.is_empty();
+        results.push(Outcome {
+            exe: rel.clone(),
+            code: out.status.code(),
+            counts: Counts::default(),
+            seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        });
+    }
+    Ok(Report {
+        schema: 1,
+        row: suite.row.clone(),
+        triple: suite.triple.clone(),
+        root: suite.root.clone(),
+        bundle_sha256,
+        executables: results.len(),
+        counts: Counts::default(),
+        skipped_by_list: Vec::new(),
+        ok,
+        results,
+    })
+}
+
+/// The ordinary run: every test executable of the bundle, on this host only.
+fn run_tests(
+    suite: &bundle::Suite,
+    path: &Path,
+    skip: &[String],
+    extra: &[OsString],
+) -> Result<Report> {
     runs_here(&suite.triple, std::env::consts::OS, std::env::consts::ARCH)?;
     let bundle_sha256 = bundle::sha256_file(path)?;
     let root = Root::claim(Path::new(&suite.root), false)?;
-    bundle::unpack(path, &suite, &root)?;
+    bundle::unpack(path, suite, &root)?;
     let mut results = Vec::new();
     let mut total = Counts::default();
     for t in &suite.tests {
@@ -173,9 +296,9 @@ pub fn run(path: &Path, skip: &[String], extra: &[OsString]) -> Result<Report> {
     let ok = results.iter().all(|r| r.code == Some(0)) && total.failed == 0 && total.passed > 0;
     Ok(Report {
         schema: 1,
-        row: suite.row,
-        triple: suite.triple,
-        root: suite.root,
+        row: suite.row.clone(),
+        triple: suite.triple.clone(),
+        root: suite.root.clone(),
         bundle_sha256,
         executables: results.len(),
         counts: total,
@@ -256,7 +379,11 @@ mod tests {
         entries.insert("src/pkg/data.txt".to_owned(), data);
         let suite = Suite {
             schema: 1,
-            row: "row".into(),
+            row: if std::env::consts::ARCH == "aarch64" {
+                "linux-arm64".into()
+            } else {
+                "linux-x64".into()
+            },
             triple: format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
             root: base.join(format!("root-{name}")).display().to_string(),
             tests: vec![Test {
@@ -316,6 +443,164 @@ mod tests {
         assert!(!run(&none, &[], &[]).unwrap().ok);
         // the tree is gone afterwards
         assert!(!base.join("root-good/src").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A bundle of the start-up row `linux-arm64`: one test executable (which a start-up run never starts),
+    /// one binary `tool` running `tool_script`, and a fake emulator that ignores `-L <sysroot>`, then runs
+    /// the binary with its argument. The tools file text names the emulator for `aarch64`; `None` names none.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn start_bundle(
+        base: &Path,
+        name: &str,
+        tool_script: &str,
+        with_emulator: bool,
+    ) -> (std::path::PathBuf, String) {
+        use crate::bundle::{fingerprint, write, Suite, Test};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        let stage = base.join(format!("stage-start-{name}"));
+        std::fs::create_dir_all(&stage).unwrap();
+        let (exe, tool, data, qemu) = (
+            stage.join("exe"),
+            stage.join("tool"),
+            stage.join("data"),
+            stage.join("qemu-aarch64"),
+        );
+        std::fs::write(&exe, "#!/bin/sh\nexit 9\n").unwrap();
+        std::fs::write(&tool, tool_script).unwrap();
+        std::fs::write(&data, "fixture").unwrap();
+        // the fake emulator: ignore `-L x`, then run the binary with the rest of its arguments
+        std::fs::write(
+            &qemu,
+            "#!/bin/sh\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        for f in [&exe, &tool, &qemu] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut entries = BTreeMap::new();
+        entries.insert("target/t/debug/deps/exe-1".to_owned(), exe);
+        entries.insert("target/t/debug/tool".to_owned(), tool);
+        entries.insert("src/pkg/data.txt".to_owned(), data);
+        let suite = Suite {
+            schema: 1,
+            row: "linux-arm64".into(),
+            triple: "aarch64-unknown-linux-gnu".into(),
+            root: base
+                .join(format!("root-start-{name}"))
+                .display()
+                .to_string(),
+            tests: vec![Test {
+                exe: "target/t/debug/deps/exe-1".into(),
+                cwd: "src/pkg".into(),
+            }],
+            bins: [("tool".to_owned(), "target/t/debug/tool".to_owned())].into(),
+            files: entries
+                .iter()
+                .map(|(k, v)| (k.clone(), fingerprint(v).unwrap()))
+                .collect(),
+        };
+        let bundle = base.join(format!("start-{name}.tar.gz"));
+        write(&bundle, &suite, &entries).unwrap();
+        let tools = if with_emulator {
+            format!(
+                r#"{{"schema": 1, "emulators": {{"aarch64": {{"qemu": "{}", "sysroot": "/sysroot"}}}}}}"#,
+                qemu.display()
+            )
+        } else {
+            r#"{"schema": 1}"#.to_owned()
+        };
+        (bundle, tools)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_start_up_run_starts_each_binary_once_through_the_emulator() {
+        let base = std::env::temp_dir().join(format!("ccmp-suite-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let good_tool = "#!/bin/sh\necho \"tool 1.0\"\n";
+        let (good, text) = start_bundle(&base, "good", good_tool, true);
+        let tools = Tools::parse(&text).unwrap();
+        // a foreign architecture goes through the emulator; the test executable (which would exit 9) never runs
+        let report = run_start(
+            &bundle::read_suite(&good).unwrap(),
+            &good,
+            &tools,
+            "linux",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].exe, "target/t/debug/tool");
+        assert_eq!(report.results[0].code, Some(0));
+        assert_eq!(report.counts, Counts::default());
+        // through run_with the row's class comes from the shipped table
+        let report = run_with(&good, &Table::builtin(), &tools, &[], &[]).unwrap();
+        assert!(report.ok, "{report:?}");
+        // a binary that exits 1 is a failed start-up run
+        let (red, text) = start_bundle(&base, "red", "#!/bin/sh\necho bad\nexit 1\n", true);
+        let tools = Tools::parse(&text).unwrap();
+        let report = run_start(
+            &bundle::read_suite(&red).unwrap(),
+            &red,
+            &tools,
+            "linux",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(
+            !report.ok && report.results[0].code == Some(1),
+            "{report:?}"
+        );
+        // a binary that prints nothing is a failed start-up run
+        let (quiet, text) = start_bundle(&base, "quiet", "#!/bin/sh\nexit 0\n", true);
+        let tools = Tools::parse(&text).unwrap();
+        let report = run_start(
+            &bundle::read_suite(&quiet).unwrap(),
+            &quiet,
+            &tools,
+            "linux",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(!report.ok, "{report:?}");
+        // without an emulator for the bundle's architecture the run is refused, naming triple and arch
+        let (good, text) = start_bundle(&base, "noemu", good_tool, false);
+        let tools = Tools::parse(&text).unwrap();
+        let e = run_start(
+            &bundle::read_suite(&good).unwrap(),
+            &good,
+            &tools,
+            "linux",
+            "x86_64",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains(
+                "a start-up run of aarch64-unknown-linux-gnu on x86_64 needs an emulator for aarch64 in the tools file"
+            ),
+            "{e}"
+        );
+        // and a bundle of the host's own architecture starts without one
+        let report = run_start(
+            &bundle::read_suite(&good).unwrap(),
+            &good,
+            &tools,
+            "linux",
+            "aarch64",
+        )
+        .unwrap();
+        assert!(report.ok, "{report:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

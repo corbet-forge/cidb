@@ -23,7 +23,7 @@ caller (a CI planner), which links this crate for the table and calls the build 
 
 | Key | Meaning |
 |---|---|
-| `[class.<name>]` | a test class: `tested` (a run makes a row "tested"), `executes` (it runs something on the executor) |
+| `[class.<name>]` | a test class: `tested` (a run makes a row "tested"), `executes` (it runs something on the executor); `start` (default false): the class runs each binary of the bundle once with `--version` instead of the test executables; it may run through the emulator the tools file names for the row's architecture |
 | `[row.<id>]` | `<os>-<arch>[-<abi>]`, lowercase |
 | `triple` | the Rust target triple (unique) |
 | `driver` | `cargo`, `zigbuild`, `apple`, `llvm-mingw`, `pkgscross`, `ndk`, `xwin` |
@@ -74,8 +74,14 @@ ccmp contains no tool path. The deployment that installs it writes one JSON file
     "llvm-mingw": { "root": "/…/llvm-mingw" },
     "pkgscross": { "x86_64-unknown-freebsd": "/…/x86_64-unknown-freebsd-clang-wrapper" },
     "ndk": { "home": "/…/ndk/<version>", "cargo-ndk": "/…/bin/cargo-ndk" },
-    "xwin": { "sdk": "/…/xwin-splat", "llvm": "/…/bin (clang-cl, lld-link, llvm-lib)" } } }
+    "xwin": { "sdk": "/…/xwin-splat", "llvm": "/…/bin (clang-cl, lld-link, llvm-lib)" } },
+  "emulators": {
+    "aarch64": { "qemu": "/…/qemu-aarch64", "sysroot": "/…" } } }
 ```
+
+`emulators` names, per architecture (in the words of `std::env::consts::ARCH`, e.g. `aarch64`), the user-mode
+emulator a start-up run uses for a binary of another architecture; `sysroot` is optional and is passed to it
+as `-L <sysroot>`.
 
 A driver whose tools are missing refuses to build and says which one is missing; `ccmp doctor` lists them.
 

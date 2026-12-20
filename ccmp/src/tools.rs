@@ -11,8 +11,14 @@
 //!     "llvm-mingw": { "root": "/…/llvm-mingw" },
 //!     "pkgscross": { "x86_64-unknown-freebsd": "/…/x86_64-unknown-freebsd-clang-wrapper" },
 //!     "ndk": { "home": "/…/ndk/<version>", "cargo-ndk": "/…/bin/cargo-ndk" },
-//!     "xwin": { "sdk": "/…/xwin-splat", "llvm": "/…/llvm-bin" } } }
+//!     "xwin": { "sdk": "/…/xwin-splat", "llvm": "/…/llvm-bin" } },
+//!   "emulators": {
+//!     "aarch64": { "qemu": "/…/qemu-aarch64", "sysroot": "/…" } } }
 //! ```
+//!
+//! `emulators` names, per architecture (in the words of `std::env::consts::ARCH`, e.g. `aarch64`), the
+//! user-mode emulator a start-up run uses for a binary of another architecture; `sysroot` is optional and is
+//! passed to it as `-L <sysroot>`.
 
 use crate::table::Driver;
 use crate::{fail, Result};
@@ -45,12 +51,23 @@ pub fn needs(driver: Driver) -> &'static [(&'static str, &'static str, bool)] {
     }
 }
 
+/// The emulator of one architecture: the program, and its sysroot when the file names one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Emulator {
+    qemu: String,
+    #[serde(default)]
+    sysroot: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tools {
     schema: u32,
     #[serde(default)]
     drivers: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    emulators: BTreeMap<String, Emulator>,
     /// Where the file was read from (for messages).
     #[serde(skip)]
     origin: String,
@@ -64,6 +81,7 @@ impl Tools {
             _ => Ok(Tools {
                 schema: 1,
                 drivers: BTreeMap::new(),
+                emulators: BTreeMap::new(),
                 origin: format!("{ENV} (not set)"),
             }),
         }
@@ -132,6 +150,17 @@ impl Tools {
         Ok(())
     }
 
+    /// The emulator the tools file names for `arch` (the word of `std::env::consts::ARCH`): the program, and
+    /// its sysroot when the file names one. `None` when the file names none for that architecture.
+    pub fn emulator(&self, arch: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+        self.emulators.get(arch).map(|e| {
+            (
+                PathBuf::from(&e.qemu),
+                e.sysroot.as_deref().map(PathBuf::from),
+            )
+        })
+    }
+
     pub fn origin(&self) -> &str {
         &self.origin
     }
@@ -169,5 +198,35 @@ mod tests {
         assert!(Tools::parse(r#"{"schema": 2}"#).is_err());
         assert!(Tools::parse(r#"{"schema": 1, "drivers": {"gcc": {}}}"#).is_err());
         assert!(Tools::parse(r#"{"schema": 1, "extra": 1}"#).is_err());
+        // an unknown key inside an emulator, and a missing program, are refused too
+        assert!(Tools::parse(
+            r#"{"schema": 1, "emulators": {"aarch64": {"qemu": "/bin/sh", "extra": 1}}}"#
+        )
+        .is_err());
+        assert!(
+            Tools::parse(r#"{"schema": 1, "emulators": {"aarch64": {"sysroot": "/x"}}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn an_emulators_section_names_the_program_and_its_sysroot() {
+        let t = Tools::parse(
+            r#"{"schema": 1,
+                "emulators": {"aarch64": {"qemu": "/bin/qemu-aarch64", "sysroot": "/sysroot"},
+                              "riscv64gc": {"qemu": "/bin/qemu-riscv64gc"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            t.emulator("aarch64"),
+            Some((
+                PathBuf::from("/bin/qemu-aarch64"),
+                Some(PathBuf::from("/sysroot"))
+            ))
+        );
+        assert_eq!(
+            t.emulator("riscv64gc"),
+            Some((PathBuf::from("/bin/qemu-riscv64gc"), None))
+        );
+        assert_eq!(t.emulator("x86_64"), None);
     }
 }

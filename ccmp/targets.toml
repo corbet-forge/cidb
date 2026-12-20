@@ -20,7 +20,9 @@ schema = 1
 
 # The test classes. `tested` marks a class whose run makes a row "tested" in a release receipt; every other
 # class leaves it "built". `executes` marks a class that runs something on the row's executor. A further class
-# is one more entry here and the rows that name it.
+# is one more entry here and the rows that name it. `start` (default false) marks a start-up class: the class
+# runs each binary of the bundle once with `--version` instead of the test executables; it may run through the
+# emulator the tools file names for the row's architecture. A start-up class executes.
 [class.native]
 tested = true
 executes = true
@@ -28,6 +30,11 @@ executes = true
 [class.none]
 tested = false
 executes = false
+
+[class.start]
+tested = false
+executes = true
+start = true
 
 # ---- Linux ----
 
@@ -49,7 +56,8 @@ executor = "linux"
 triple = "aarch64-unknown-linux-gnu"
 driver = "zigbuild"
 glibc = "2.39"
-test = "none"
+test = "start"
+executor = "linux"
 aliases = ["linux-aarch64"]
 
 # ---- macOS ----
