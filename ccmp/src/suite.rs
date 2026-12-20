@@ -424,9 +424,12 @@ mod tests {
         assert_eq!((report.counts.passed, report.counts.failed), (1, 0));
         assert_eq!(report.results[0].code, Some(0));
         // an ordinary test run never reads the tools file (only a start-up run needs its emulators)
+        // (its own bundle and root: a root claimed again at once can still be locked by a child another test
+        // forked before it exec'd, which holds a copy of the lock's descriptor until then)
         if std::env::consts::ARCH == "x86_64" {
+            let fresh = script_bundle(&base, "unread", &format!("#!/bin/sh\n{line}\n"));
             let unread = run_with(
-                &good,
+                &fresh,
                 &Table::builtin(),
                 || Err(fail("the tools file was read")),
                 &[],
