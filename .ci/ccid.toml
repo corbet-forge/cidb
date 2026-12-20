@@ -32,3 +32,14 @@ runs_on = "linux"
 checks = ["windows-compile"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+# The first binary release of ccmp, cut by cidr's release flow (.ci/release.toml; forge release only, no registry):
+# one static x86_64 Linux binary, built only when a release is dispatched. Copied in shape from cidr's
+# current .ci/release-build.sh; ccmp's dependencies are pure Rust, so no musl C compiler is needed.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+[publish]
