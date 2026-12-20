@@ -40,11 +40,11 @@ The Dagger module is not run by CI; it is a dormant scaffold.
 
 | Item | State |
 |---|---|
-| Org, remotes, licence | Org `corbet-libre`; remotes on Forgejo, GitHub, GitLab, Bitbucket; licence LGPL-3.0-or-later (see `LICENSE.md`) |
+| Org, remotes, licence | Org `corbet-libre`; remotes on Forgejo, GitHub, GitLab, Bitbucket; licence LGPL-3.0-only WITH LGPL-3.0-linking-exception (see the letter's `LICENSE` and `LICENSES/`) |
 | Dagger engine | `v0.21.10` (see `rust/dagger.json`) |
 | SDK language | Go |
 | Generated SDK files | Not committed; run `dagger develop` inside a module to generate them |
 
 ## Licence
 
-LGPL-3.0-or-later. The full text is in `LICENSE.md`.
+LGPL-3.0-only WITH LGPL-3.0-linking-exception. The texts are in the letter's `LICENSE` and `LICENSES/` (see `REUSE.toml`).
