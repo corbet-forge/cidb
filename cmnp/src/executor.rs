@@ -1347,18 +1347,18 @@ mod tests {
         let mut environment = Environment::new();
         environment.insert("PATH".into(), bin.as_os_str().to_owned());
         write(
-            "rustc 1.99.0 (aaaa 2026-11-01)\ncommit-hash: aaaa",
+            "rustc 1.99.0 (aaaa)\ncommit-hash: aaaa",
             "cargo 1.99.0\ncommit-hash: cccc",
         );
         let original = identity(&check, &environment);
         assert_eq!(identity(&check, &environment), original);
         write(
-            "rustc 1.99.0 (bbbb 2026-11-02)\ncommit-hash: bbbb",
+            "rustc 1.99.0 (bbbb)\ncommit-hash: bbbb",
             "cargo 1.99.0\ncommit-hash: cccc",
         );
         assert_ne!(identity(&check, &environment), original);
         write(
-            "rustc 1.99.0 (aaaa 2026-11-01)\ncommit-hash: aaaa",
+            "rustc 1.99.0 (aaaa)\ncommit-hash: aaaa",
             "cargo 1.99.0\ncommit-hash: dddd",
         );
         assert_ne!(identity(&check, &environment), original);
@@ -1383,7 +1383,7 @@ mod tests {
         assert!(reason.contains("no compiler driver library"), "{reason}");
     }
 
-    /// The runner's shape (read on the runner 2026-12-19): `CC = "sccache-corbet cc"`, `CXX =
+    /// The runner's shape (read on the runner): `CC = "sccache-corbet cc"`, `CXX =
     /// "sccache-corbet c++"`, `RUSTC_WRAPPER = kache-corbet`, `KACHE_FALLBACK = sccache-corbet`, every
     /// program on the job's PATH by its bare name. The release of that day bypassed every cargo check
     /// of the runner with "Missing cache tool: sccache-corbet cc": the whole value was looked up as one
@@ -1396,7 +1396,7 @@ mod tests {
         let (_sysroot, bin, versions) = mutable_toolchain(directory.path());
         write_versions(
             &versions,
-            "rustc 1.99.0 (aaaa 2026-11-01)\ncommit-hash: aaaa",
+            "rustc 1.99.0 (aaaa)\ncommit-hash: aaaa",
             "cargo 1.99.0\ncommit-hash: cccc",
         );
         for name in ["cc", "c++", "sccache-corbet", "kache-corbet"] {

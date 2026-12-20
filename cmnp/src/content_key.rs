@@ -329,7 +329,7 @@ fn write_state(state_path: &Path, state: &AttemptState) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut temp, state)?;
     temp.flush()?;
-    // A store shared by a group (a setgid directory writable by its group: the verdict store of the CI runner and the land gate) keeps its records readable and replaceable by
+    // A store shared by a group (a setgid directory writable by its group: the verdict store of the CI runner) keeps its records readable and replaceable by
     // that group; a private store keeps the temp file's 0600.
     #[cfg(unix)]
     {

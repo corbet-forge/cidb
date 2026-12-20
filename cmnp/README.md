@@ -91,14 +91,14 @@ fails the job.
 |---|---|
 | Stage | pilot |
 | Org | `corbet-foss`, mirrored on Forgejo, GitHub, GitLab, Bitbucket |
-| Remote cache | bazel-remote (planned); the address in the template is a placeholder |
+| Remote cache | bazel-remote on `<cache host>/cache/bazel-remote` (planned); the address in the template is a placeholder |
 | Toolchain pins | Placeholders; policy "current stable Rust without exact pins" is still to be reconciled with proto lockfiles |
 
 ## Licence
 
 LGPL-3.0-or-later. The full text is in `LICENSE.md`.
 
-## Runner notes (from the dotkeeper pilot, 2026-10-05)
+## Runner notes (from the dotkeeper pilot)
 
 - Persist only `.moon/cache/hashes` and `.moon/cache/outputs` between runs; the rest of `.moon/cache` holds absolute checkout paths and breaks the next run.
 - Put `$PROTO_HOME/bin` on PATH (not the proto shims); `git` must be on PATH for `proto install`.
