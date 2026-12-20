@@ -23,24 +23,23 @@ each command through `sh -c` in a container and returns their output.
 |---|---|
 | `rust/` | Rust environment module, written with the Go SDK: toolchain image, cargo registry and target cache volumes, runs the given check commands |
 | `policy/` | Shared settings (planned); currently only its `README.md` |
-| `.ci/` | ccid manifest (`ccid.toml`) and the generated job manifest (`jobs.json`) |
-| `.forgejo/workflows/ci.yml` | Generated Forgejo Actions workflow; edit `.ci/ccid.toml` instead |
 | `.prototools` | Pins moon `2.4.6` |
 
 TypeScript and Python modules follow the same pattern when needed.
 
 ## CI
 
-The manifest defines the check `verify`: `gofmt -l rust/` must print nothing.
-One job, also named `verify`, runs on Forgejo with runner label `linux`, on
-manual dispatch, through `ccid:run-declared-checks`.
+CI is declared in the letter's `.ci/ccid.toml`. The check `cdgr-gofmt` requires
+`gofmt -l cdgr/rust/` to print nothing. The job `cdgr` runs it on Forgejo with runner
+label `linux`, on manual dispatch only, through `ccid:run-declared-checks` (the
+generated workflow is the letter's `.forgejo/workflows/cdgr.yml`).
 The Dagger module is not run by CI; it is a dormant scaffold.
 
 ## Status
 
 | Item | State |
 |---|---|
-| Org, remotes, licence | Org `corbet-libre`; remotes on Forgejo, GitHub, GitLab, Bitbucket; licence LGPL-3.0-only WITH LGPL-3.0-linking-exception (see the letter's `LICENSE` and `LICENSES/`) |
+| Home, licence | The directory `cdgr/` of the letter `corbet-forge/cidb`; the former repository `corbet-libre/cdgr` is archived. Licence LGPL-3.0-only WITH LGPL-3.0-linking-exception (see the letter's `LICENSE` and `LICENSES/`) |
 | Dagger engine | `v0.21.10` (see `rust/dagger.json`) |
 | SDK language | Go |
 | Generated SDK files | Not committed; run `dagger develop` inside a module to generate them |
