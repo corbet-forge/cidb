@@ -2,8 +2,24 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "e8ff8fc11b4d7fcc6352f97c8441359e241bd18cc702b29f844dd7c3d26215fb",
+  "manifest_sha256": "530376d6d4c9799186484b5a0912d4b6082c6112b5f5a27d6bef8c0ba87e27cb",
   "jobs": {
+    "cdgr": {
+      "job": "cdgr",
+      "scheduler": "forgejo",
+      "checks": [
+        "cdgr-gofmt"
+      ],
+      "workflow": "cdgr",
+      "command": [
+        "ccid:run-declared-checks"
+      ],
+      "runs_on": "linux",
+      "events": [
+        "manual"
+      ],
+      "archive_inputs": true
+    },
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",

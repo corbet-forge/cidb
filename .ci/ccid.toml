@@ -42,4 +42,19 @@ commands = [["bash", ".ci/release-build.sh"]]
 # never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
 cache = false
 
+# cdgr: its own CI declared one check, gofmt over the Dagger module, in a job that runs by hand only (events = ["manual"]). Copied; not run per commit.
+[checks.cdgr-gofmt]
+kind = "commands"
+commands = [["bash", "-c", "set -euo pipefail\ntest -z \"$(gofmt -l cdgr/rust/)\""]]
+cache_tools = [["go", "version"]]
+cache_outputs = []
+
+[jobs.cdgr]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["cdgr-gofmt"]
+workflow = "cdgr"
+command = ["ccid:run-declared-checks"]
+events = ["manual"]
+
 [publish]
