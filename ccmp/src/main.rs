@@ -1,7 +1,7 @@
 //! The `ccmp` command. See `ccmp help`.
 
-use ccmp::driver::{self, Request};
-use ccmp::project::{declared_rows, Workspace};
+use ccmp::driver;
+use ccmp::project::declared_rows;
 use ccmp::table::{Driver, Table};
 use ccmp::tools::{self, Tools};
 use ccmp::{fail, shim, Result};
@@ -82,77 +82,32 @@ fn build(mut args: Args) -> Result<()> {
         }
     }
     let row_id = row.ok_or_else(|| fail(format!("build needs --row\n\n{USAGE}")))?;
-    let table = Table::builtin();
-    let row = table.row(&row_id)?;
+    Table::builtin().row(&row_id)?; // an unknown row is reported before the tools file, as before the move
     let tools = Tools::from_env()?;
-    if !tests && (root.is_some() || !sources.is_empty()) {
-        return Err(fail("--root and --source belong to a test build (--tests)"));
-    }
     let manifest = absolute(&manifest.unwrap_or_else(|| PathBuf::from("Cargo.toml")))?;
-    let ws = Workspace::load(Path::new("cargo"), &manifest)?;
     let out = match out {
-        Some(o) => absolute(&o)?,
-        None => ws.target_directory().join("ccmp").join(&row.id),
+        Some(o) => Some(absolute(&o)?),
+        None => None,
     };
-    // a test build runs on a copy of the tracked files below the fixed root
-    let (claim, copied) = if tests {
-        let dir = match root {
-            Some(r) => absolute(&r)?,
-            None => PathBuf::from(format!(
-                "/var/tmp/ccmp-{}-{}",
-                ws.root()
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "project".into()),
-                row.id
-            )),
-        };
-        let claim = ccmp::bundle::Root::claim(&dir, true)?;
-        let top = ccmp::bundle::git_top(ws.root())?;
-        let ws_rel = ccmp::bundle::relative_to_top(&top, ws.root(), "the workspace")?;
-        let mut paths = vec![if ws_rel.as_os_str().is_empty() {
-            ".".to_owned()
-        } else {
-            ws_rel.to_string_lossy().into_owned()
-        }];
-        paths.extend(sources);
-        let copied = ccmp::bundle::copy_tracked(&top, &paths, &claim.src())?;
-        // the manifest's directory is resolved, its own name is kept (a manifest may itself be a link)
-        let manifest_rel = ccmp::bundle::relative_to_top(
-            &top,
-            manifest.parent().unwrap_or(Path::new("/")),
-            "the manifest",
-        )?
-        .join(manifest.file_name().unwrap_or_default());
-        (Some((claim, manifest_rel)), copied)
-    } else {
-        (None, Vec::new())
+    let root = match root {
+        Some(r) => Some(absolute(&r)?),
+        None => None,
     };
-    let (ws, manifest, target_dir) = match &claim {
-        Some((c, manifest_rel)) => {
-            let m = c.src().join(manifest_rel);
-            (Workspace::load(Path::new("cargo"), &m)?, m, c.target())
-        }
-        None => {
-            let t = ws.target_directory().to_path_buf();
-            (ws, manifest, t)
-        }
-    };
-    let selection = ws.select(&packages, &bins)?;
-    let req = Request {
-        row,
-        manifest,
-        workspace_root: ws.root().to_path_buf(),
-        root: claim.as_ref().map(|(c, _)| c.dir().to_path_buf()),
-        sources: copied,
-        selection,
+    let req = ccmp::build::Request {
+        row: row_id,
+        packages,
+        bins,
         profile,
         tests,
-        locked: true,
+        manifest,
+        out,
+        root,
+        sources,
         cargo_args,
     };
-    let m = ccmp::build::run(&req, &tools, table.tested(row), &target_dir, &out)?;
-    drop(claim);
+    let outcome = ccmp::build::build_row(&req, &tools)?;
+    let m = &outcome.manifest;
+    let out = &outcome.out;
     for f in &m.files {
         println!("{}  {}", f.sha256, out.join(&f.path).display());
     }

@@ -4,8 +4,9 @@
 //! (see [`crate::bundle`]) for a test build, and `ccmp-<row>.json`: the row, the tools and their identities, and
 //! the sha256 and size of every file.
 
-use crate::driver::{self, Request};
-use crate::table::{Driver, Row};
+use crate::driver::{self, Request as DriverRequest};
+use crate::project::Workspace;
+use crate::table::{Driver, Row, Table};
 use crate::tools::Tools;
 use crate::{bundle, fail, shim, Result};
 use serde::Serialize;
@@ -218,7 +219,13 @@ fn sign_adhoc(rcodesign: &Path, src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Bring one produced file to `dst`, with the driver's finishing step and its check.
-fn finish(row: &Row, req: &Request<'_>, tools: &Tools, src: &Path, dst: &Path) -> Result<String> {
+fn finish(
+    row: &Row,
+    req: &DriverRequest<'_>,
+    tools: &Tools,
+    src: &Path,
+    dst: &Path,
+) -> Result<String> {
     let min = driver::min_macos(req);
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir)?;
@@ -257,9 +264,120 @@ fn finish(row: &Row, req: &Request<'_>, tools: &Tools, src: &Path, dst: &Path) -
     driver::check_output(row, min, &bytes).map_err(|e| fail(format!("{}: {e}", dst.display())))
 }
 
+/// What a build of one row needs, after argument parsing: the row (id or alias) and the selection of this build.
+pub struct Request {
+    pub row: String,
+    pub packages: Vec<String>,
+    pub bins: Vec<String>,
+    /// A cargo profile name: `release` is the default, `dev` and a custom one are also possible.
+    pub profile: String,
+    /// Build the test executables instead of the binaries.
+    pub tests: bool,
+    /// The workspace's `Cargo.toml`, absolute (the build runs in a scratch directory).
+    pub manifest: PathBuf,
+    /// The output directory, absolute; `None` is `<target dir>/ccmp/<row id>`.
+    pub out: Option<PathBuf>,
+    /// A test build: the fixed root it runs below.
+    pub root: Option<PathBuf>,
+    /// A test build: the source files copied below `<root>/src`, relative to the Git top.
+    pub sources: Vec<String>,
+    /// Extra arguments for cargo, after `--`.
+    pub cargo_args: Vec<OsString>,
+}
+
+/// What a build of one row left behind: where it went and the manifest it wrote.
+pub struct Outcome {
+    /// The output directory the files (and the manifest) are in.
+    pub out: PathBuf,
+    /// The manifest `ccmp-<row>.json` in [`Outcome::out`].
+    pub manifest_path: PathBuf,
+    pub manifest: Manifest,
+}
+
+/// What `ccmp build` runs, for library callers (ccid): resolve one row, load the workspace, run its build and
+/// write the outputs.
+pub fn build_row(req: &Request, tools: &Tools) -> Result<Outcome> {
+    let table = Table::builtin();
+    let row = table.row(&req.row)?;
+    if !req.tests && (req.root.is_some() || !req.sources.is_empty()) {
+        return Err(fail("--root and --source belong to a test build (--tests)"));
+    }
+    let manifest = req.manifest.clone();
+    let ws = Workspace::load(Path::new("cargo"), &manifest)?;
+    let out = match &req.out {
+        Some(o) => o.clone(),
+        None => ws.target_directory().join("ccmp").join(&row.id),
+    };
+    // a test build runs on a copy of the tracked files below the fixed root
+    let (claim, copied) = if req.tests {
+        let dir = match &req.root {
+            Some(r) => r.clone(),
+            None => PathBuf::from(format!(
+                "/var/tmp/ccmp-{}-{}",
+                ws.root()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "project".into()),
+                row.id
+            )),
+        };
+        let claim = bundle::Root::claim(&dir, true)?;
+        let top = bundle::git_top(ws.root())?;
+        let ws_rel = bundle::relative_to_top(&top, ws.root(), "the workspace")?;
+        let mut paths = vec![if ws_rel.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            ws_rel.to_string_lossy().into_owned()
+        }];
+        paths.extend(req.sources.iter().cloned());
+        let copied = bundle::copy_tracked(&top, &paths, &claim.src())?;
+        // the manifest's directory is resolved, its own name is kept (a manifest may itself be a link)
+        let manifest_rel = bundle::relative_to_top(
+            &top,
+            manifest.parent().unwrap_or(Path::new("/")),
+            "the manifest",
+        )?
+        .join(manifest.file_name().unwrap_or_default());
+        (Some((claim, manifest_rel)), copied)
+    } else {
+        (None, Vec::new())
+    };
+    let (ws, manifest, target_dir) = match &claim {
+        Some((c, manifest_rel)) => {
+            let m = c.src().join(manifest_rel);
+            (Workspace::load(Path::new("cargo"), &m)?, m, c.target())
+        }
+        None => {
+            let t = ws.target_directory().to_path_buf();
+            (ws, manifest, t)
+        }
+    };
+    let selection = ws.select(&req.packages, &req.bins)?;
+    let driver_req = DriverRequest {
+        row,
+        manifest,
+        workspace_root: ws.root().to_path_buf(),
+        root: claim.as_ref().map(|(c, _)| c.dir().to_path_buf()),
+        sources: copied,
+        selection,
+        profile: req.profile.clone(),
+        tests: req.tests,
+        locked: true,
+        cargo_args: req.cargo_args.clone(),
+    };
+    let manifest = run(&driver_req, tools, table.tested(row), &target_dir, &out)?;
+    let manifest_path = out.join(format!("ccmp-{}.json", manifest.row));
+    drop(claim);
+    Ok(Outcome {
+        out,
+        manifest_path,
+        manifest,
+    })
+}
+
 /// Run one build into `out`.
 pub fn run(
-    req: &Request<'_>,
+    req: &DriverRequest<'_>,
     tools: &Tools,
     table_class_tested: bool,
     target_dir: &Path,
