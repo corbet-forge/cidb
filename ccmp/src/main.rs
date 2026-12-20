@@ -29,6 +29,8 @@ ccmp: build a Rust project for one row of the target table
       print the table as JSON, or the rows DIR/.ci/ccid.toml declares, joined with the table
   ccmp doctor
       which drivers this host provides (the tools file named by CCMP_TOOLS); exit 1 if a named tool is missing
+  ccmp --version
+      print `ccmp <version>`
 
 A row id may be given in an older spelling the table lists as an alias.";
 
@@ -291,6 +293,10 @@ fn main() -> ExitCode {
         "doctor" => doctor(),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
+            Ok(())
+        }
+        "--version" => {
+            println!("ccmp {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => Err(fail(USAGE)),

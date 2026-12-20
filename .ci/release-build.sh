@@ -45,3 +45,5 @@ install -m 0755 "$CARGO_TARGET_DIR/$target/release/ccmp" "$out"
 file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
 if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
 env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
+# And it answers with the released version, as the release record names it.
+[ "$(env -i "$out" --version)" = "ccmp $CIDR_RELEASE_VERSION" ] || { echo "$out --version does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
