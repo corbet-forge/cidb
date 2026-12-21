@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# wild-cc: three-stage Rust link driver: Wild first, mold when Wild cannot link, and rustc's own
+# link as the last resort so a build never breaks on the linker choice.
+#
+# Selected through cargo's linker setting ([target.x86_64-unknown-linux-gnu] linker = "wild-cc"),
+# not through rustflags/link-arg or CARGO_* variables: build caches that omit `-C linker` from
+# compile keys keep rlib/rmeta units cached while re-keying only linked units (bins, test harnesses,
+# dylibs, proc-macros) on the linker that actually ran.
+#
+# The C compiler driver is the current environment's: `gcc` when the environment names a single
+# compiler in CC (for example CC=gcc inside a toolchain shell), otherwise `cc` from PATH. The driver
+# swaps ONLY the linker. Rustc's own lld selection (rustc >= 1.90 on x86_64-linux: `-B <sysroot>/gcc-ld
+# -fuse-ld=lld`) is dropped and the same link runs with `cc -B <private wild dir>`: that directory holds
+# `ld`, a symlink to the unwrapped Wild binary. A wrapped Wild binary that injects RUNPATH entries can
+# mix host and toolchain libc; an unwrapped Wild writes no RUNPATH, so the interpreter and every search
+# path come from the environment's C driver.
+#
+# Stages, each an identical retry of the same link (same input, same output):
+#   1. Wild, through -B <wild dir> (works with any gcc; avoids -fuse-ld=wild, which needs gcc >= 16.1);
+#   2. mold, through -B <mold dir> -fuse-ld=mold;
+#   3. rustc's own link, arguments unchanged (on rustc >= 1.90 with bundled lld: rust-lld through
+#      -B <sysroot>/gcc-ld -fuse-ld=lld; otherwise whatever that rustc would have used).
+# With CMTY_WILD=0 or WILD_CC_FORCE_MOLD=1, mold links first (test/diagnostic switch). WILD_CC_CC
+# overrides the driver binary (primarily for tests).
+#
+# Following the environment's C compiler rather than embedding a fixed compiler keeps each build
+# self-consistent with its ambient pkg-config and library search paths, whether running on a bare
+# host or inside a hermetically configured toolchain shell.
+#
+# Linker queries (`-print-prog-name=ld.lld` with rustc's `-B <gcc-ld>`, or `-print-prog-name=ld`)
+# answer the `ld` in the private Wild directory (or `ld.mold` when mold is forced), so cache keys
+# reflect the linker that runs first. Every other query (`--version`, `-print-file-name=` for CRT
+# probes, `-print-search-dirs`, ...) delegates to the current C driver.
+#
+# Log: one TSV line per Rust link,
+# `<epoch> <wild|mold|lld|failed> <wild exit> <mold exit> <lld exit> <wall s> <rsp|args> <output>`,
+# in $WILD_CC_LOG (default ${XDG_STATE_HOME:-~/.local/state}/wild-cc/links.tsv). stderr stays silent
+# while Wild links; a fallback prints exactly one line naming the stage that linked.
+set -uo pipefail
+
+wild_dir="${WILD_CC_WILD_DIR:-@WILD_DIR@}"
+mold_dir="${WILD_CC_MOLD_DIR:-@MOLD_DIR@}"
+wild_linker="$wild_dir/ld"
+
+log_path() {
+  printf '%s' "${WILD_CC_LOG:-${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/wild-cc/links.tsv}"
+}
+
+write_log() { # linked wild_rc mold_rc lld_rc start_us mode output
+  local p now_us ms
+  p=$(log_path)
+  mkdir -p "$(dirname "$p")" 2>/dev/null || return 0
+  now_us=${EPOCHREALTIME//[!0-9]/}
+  ms=$(( (now_us - $5) / 1000 ))
+  printf '%s\t%s\t%s\t%s\t%s\t%d.%03d\t%s\t%s\n' \
+    "${EPOCHSECONDS:-0}" "$1" "$2" "$3" "$4" $((ms / 1000)) $((ms % 1000)) "$6" "$7" >>"$p" 2>/dev/null || return 0
+}
+
+# The C driver of the current environment. CC names it when it is one compiler (a toolchain shell
+# sets CC=gcc); a wrapper command such as CC="sccache cc" is not a single driver, so `cc` from PATH
+# is used there. A bare name is searched on PATH as execvp would, skipping this script itself so a
+# symlink named `cc` cannot recurse; an absolute path is used as given.
+resolve_cc() { # name
+  local IFS=: dir cand self name=$1
+  self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+  for dir in $PATH; do
+    [ -n "$dir" ] || dir=.
+    cand="$dir/$name"
+    [ -f "$cand" ] && [ -x "$cand" ] || continue
+    [ "$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")" = "$self" ] && continue
+    printf '%s\n' "$cand"
+    return 0
+  done
+  return 1
+}
+
+real_cc=${WILD_CC_CC:-}
+if [ -z "$real_cc" ]; then
+  case "${CC:-}" in
+    '' | *[[:space:]]*) real_cc=cc ;;
+    *) real_cc=$CC ;;
+  esac
+fi
+case "$real_cc" in
+  */*) [ -x "$real_cc" ] || { echo "wild-cc: not executable: $real_cc" >&2; exit 127; } ;;
+  *) cc_name=$real_cc; real_cc=$(resolve_cc "$cc_name") || { echo "wild-cc: no $cc_name on PATH" >&2; exit 127; } ;;
+esac
+
+use_wild=1
+[ "${CMTY_WILD:-1}" = 0 ] && use_wild=0
+[ "${WILD_CC_FORCE_MOLD:-0}" = 1 ] && use_wild=0
+
+# --version and compiler identity queries belong to the current C driver.
+case "${1:-}" in
+  --version|-dumpversion|-dumpmachine|-dumpfullversion|--help|--target-help)
+    exec "$real_cc" "$@" ;;
+esac
+
+# Answer `-print-prog-name` queries with the linker this driver will run first.
+prog=""
+for a in "$@"; do
+  case "$a" in
+    -print-prog-name=*) prog=${a#-print-prog-name=} ;;
+  esac
+done
+if [ -z "$prog" ] && [ "${1:-}" = "-print-prog-name" ] && [ $# -ge 2 ]; then
+  prog=$2
+fi
+if [ -n "$prog" ]; then
+  primary="$wild_linker"
+  [ "$use_wild" = 0 ] && primary="$mold_dir/ld.mold"
+  case "$prog" in
+    ld|ld.lld|ld.wild) printf '%s\n' "$primary"; exit 0 ;;
+    ld.mold|mold) printf '%s\n' "$mold_dir/ld.mold"; exit 0 ;;
+    *) exec "$real_cc" "$@" ;;
+  esac
+fi
+
+# Every other -print-* / -### query belongs to the C driver (for example `-print-file-name=` CRT probes).
+for a in "$@"; do
+  case "$a" in
+    -print-*|-###) exec "$real_cc" "$@" ;;
+  esac
+done
+
+# Expand rustc's response file (if any) first: the link marker (`-nodefaultlibs`), the output, and the
+# linker choice may live inside it depending on the rustc version and command-line length.
+had_rsp=0
+flat=()
+for a in "$@"; do
+  case "$a" in
+    @?*)
+      had_rsp=1
+      f=${a#@}
+      [ -f "$f" ] || exec "$real_cc" "$@"
+      while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] && flat+=("$line")
+      done <"$f"
+      ;;
+    *) flat+=("$a") ;;
+  esac
+done
+
+# Is this a Rust link? rustc marks its own link with `-nodefaultlibs` plus `-o`. Compile-only work
+# (build scripts calling cc, -c/-S/-E, assembler, probes) passes through to the C driver unchanged,
+# keeping any response file untouched.
+compile_only=0
+has_o=0
+nodefault=0
+for a in "${flat[@]}"; do
+  case "$a" in
+    -c|-S|-E|-M|-MM|-fsyntax-only) compile_only=1 ;;
+  esac
+  [ "$a" = "-o" ] && has_o=1
+  [ "$a" = "-nodefaultlibs" ] && nodefault=1
+done
+[ "$nodefault" = 1 ] && [ "$has_o" = 1 ] && [ "$compile_only" = 0 ] || exec "$real_cc" "$@"
+
+# The same link without rustc's bundled-lld selection (and without any other linker choice). A later
+# -fuse-ld or --ld-path would override ours, so all are stripped; a -B dir holding rustc's gcc-ld
+# shims is stripped too.
+clean=()
+i=0
+while [ "$i" -lt "${#flat[@]}" ]; do
+  a=${flat[$i]}
+  if [ "$a" = "-B" ] && [ $((i + 1)) -lt "${#flat[@]}" ]; then
+    case "${flat[$((i + 1))]}" in
+      */gcc-ld) i=$((i + 2)); continue ;;
+    esac
+  fi
+  if [ "$a" = "--ld-path" ] && [ $((i + 1)) -lt "${#flat[@]}" ]; then
+    i=$((i + 2)); continue
+  fi
+  case "$a" in
+    -B*/gcc-ld|-fuse-ld=*|--ld-path=*) ;;
+    *) clean+=("$a") ;;
+  esac
+  i=$((i + 1))
+done
+
+out="?"
+i=0
+while [ "$i" -lt "${#clean[@]}" ]; do
+  a=${clean[$i]}
+  if [ "$a" = "-o" ] && [ $((i + 1)) -lt "${#clean[@]}" ]; then
+    out=${clean[$((i + 1))]}
+  fi
+  case "$a" in
+    -o?*) out=${a#-o} ;;
+  esac
+  i=$((i + 1))
+done
+
+err_wild=$(mktemp "${TMPDIR:-/tmp}/wild-cc-wild.XXXXXXXX") || exec "$real_cc" "${clean[@]}"
+err_mold=$(mktemp "${TMPDIR:-/tmp}/wild-cc-mold.XXXXXXXX") || exec "$real_cc" "${clean[@]}"
+err_lld=$(mktemp "${TMPDIR:-/tmp}/wild-cc-lld.XXXXXXXX") || exec "$real_cc" "${clean[@]}"
+rsp_out=""
+orig_rsp=""
+cleanup() { rm -f "$err_wild" "$err_mold" "$err_lld" "$rsp_out" "$orig_rsp"; }
+trap cleanup EXIT
+
+# rustc hands very long link lines as @file; expanding and re-execing them directly would hit ARG_MAX.
+# Re-emit the retargeted argument vector as a response file for gcc in that case (gcc expands it itself).
+link_args=("${clean[@]}")
+if [ "$had_rsp" = 1 ] || [ "${#clean[@]}" -gt 1000 ]; then
+  rsp_out=$(mktemp "${TMPDIR:-/tmp}/wild-cc-rsp.XXXXXXXX") || exit 127
+  printf '%s\n' "${clean[@]}" >"$rsp_out"
+  link_args=("@$rsp_out")
+fi
+
+log_mode=args
+[ "$had_rsp" = 1 ] && log_mode=rsp
+
+# Per-link thread cap. Wild sizes its thread pool by core count and, under parallel cargo links, can
+# oversubscribe the host; cap each link to min(nproc, 8), with WILD_CC_THREADS as an override. Wild
+# reads no environment variable for this (RAYON_NUM_THREADS/WILD_THREADS are ignored): only --thread-count.
+wild_threads=${WILD_CC_THREADS:-}
+if [ -z "$wild_threads" ]; then
+  wild_threads=$(nproc 2>/dev/null || echo 8)
+  [ "$wild_threads" -gt 8 ] 2>/dev/null && wild_threads=8
+fi
+case "$wild_threads" in ''|*[!0-9]*|0) wild_threads=8 ;; esac
+
+start_us=${EPOCHREALTIME//[!0-9]/}
+wild_rc=-
+mold_rc=-
+lld_rc=-
+first_wild_err=""
+first_mold_err=""
+
+if [ "$use_wild" = 1 ]; then
+  "$real_cc" -B"$wild_dir" "-Wl,--thread-count=$wild_threads" "${link_args[@]}" 2>"$err_wild"
+  wild_rc=$?
+  if [ "$wild_rc" = 0 ]; then
+    cat "$err_wild" >&2
+    write_log wild 0 - - "$start_us" "$log_mode" "$out"
+    exit 0
+  fi
+  first_wild_err=$(grep -m1 -v '^[[:space:]]*$' "$err_wild" 2>/dev/null | head -c 300)
+fi
+
+"$real_cc" -B"$mold_dir" -fuse-ld=mold "-Wl,--threads=$wild_threads" "${link_args[@]}" 2>"$err_mold"
+mold_rc=$?
+if [ "$mold_rc" = 0 ]; then
+  if [ "$use_wild" = 1 ]; then
+    printf 'wild-cc: FALLBACK mold linked %s (wild exit %s: %s)\n' "$out" "$wild_rc" "${first_wild_err:-no output}" >&2
+  else
+    cat "$err_mold" >&2
+  fi
+  write_log mold "$wild_rc" 0 - "$start_us" "$log_mode" "$out"
+  exit 0
+fi
+first_mold_err=$(grep -m1 -v '^[[:space:]]*$' "$err_mold" 2>/dev/null | head -c 300)
+
+# Stage 3: rustc's own link, arguments unchanged (on rustc >= 1.90: rust-lld through the gcc-ld dir).
+# The original @file is reused when rustc passed one, so the retry is byte-identical.
+if [ "$had_rsp" = 1 ]; then
+  "$real_cc" "$@" 2>"$err_lld"
+else
+  orig_args=("${flat[@]}")
+  if [ "${#orig_args[@]}" -gt 1000 ]; then
+    orig_rsp=$(mktemp "${TMPDIR:-/tmp}/wild-cc-orig.XXXXXXXX") || exit 127
+    printf '%s\n' "${orig_args[@]}" >"$orig_rsp"
+    orig_args=("@$orig_rsp")
+  fi
+  "$real_cc" "${orig_args[@]}" 2>"$err_lld"
+fi
+lld_rc=$?
+if [ "$lld_rc" = 0 ]; then
+  cat "$err_lld" >&2
+  if [ "$use_wild" = 1 ]; then
+    printf 'wild-cc: FALLBACK lld linked %s (wild exit %s: %s; mold exit %s: %s)\n' \
+      "$out" "$wild_rc" "${first_wild_err:-no output}" "$mold_rc" "${first_mold_err:-no output}" >&2
+  else
+    printf 'wild-cc: FALLBACK lld linked %s (mold exit %s: %s)\n' "$out" "$mold_rc" "${first_mold_err:-no output}" >&2
+  fi
+  write_log lld "$wild_rc" "$mold_rc" 0 "$start_us" "$log_mode" "$out"
+  exit 0
+fi
+
+cat "$err_wild" >&2
+cat "$err_mold" >&2
+cat "$err_lld" >&2
+write_log failed "$wild_rc" "$mold_rc" "$lld_rc" "$start_us" "$log_mode" "$out"
+exit "$lld_rc"

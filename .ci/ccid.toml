@@ -14,10 +14,14 @@ jobs = ["verify", "windows-compile"]
 kind = "cargo"
 workspace = true
 
+[checks.wild-cc]
+kind = "commands"
+commands = [["bash", "wild-cc/wild-cc.test.sh"]]
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test"]
+checks = ["test", "wild-cc"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 

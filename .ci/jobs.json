@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "530376d6d4c9799186484b5a0912d4b6082c6112b5f5a27d6bef8c0ba87e27cb",
+  "manifest_sha256": "0186c0d5930fbbe04c354954dac2051d212b0ae3c71fd1244e69a6709bf68e98",
   "jobs": {
     "cdgr": {
       "job": "cdgr",
@@ -25,6 +25,7 @@
       "scheduler": "forgejo",
       "checks": [
         "test",
+        "wild-cc",
         "portable-paths"
       ],
       "workflow": "ci",
