@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "0186c0d5930fbbe04c354954dac2051d212b0ae3c71fd1244e69a6709bf68e98",
+  "manifest_sha256": "ec77df329a5a69ca12284cda173acdb8c5d791fb7c2876bde161938e60bc81b5",
   "jobs": {
     "cdgr": {
       "job": "cdgr",
@@ -26,6 +26,7 @@
       "checks": [
         "test",
         "wild-cc",
+        "crst-tests",
         "portable-paths"
       ],
       "workflow": "ci",

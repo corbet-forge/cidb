@@ -18,10 +18,22 @@ workspace = true
 kind = "commands"
 commands = [["bash", "wild-cc/wild-cc.test.sh"]]
 
+# crst: its own CI declared one check, the hermetic tests: the cache layout, the prebuilt xtask and the two sccache
+# wrappers (stub sccache, stub systemctl, private port). test-cmty-dylib.sh builds two small crates and
+# test-target-seed.sh needs a reflink-capable filesystem; both run by hand on a builder, never here.
+[checks.crst-tests]
+kind = "commands"
+commands = [
+  ["python3", "-I", "crst/test_cache_layout.py"],
+  ["python3", "-I", "crst/test_xtask_bin.py"],
+  ["bash", "crst/test-sccache-wrap.sh"],
+  ["bash", "crst/test-sccache-cc.sh"],
+]
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test", "wild-cc"]
+checks = ["test", "wild-cc", "crst-tests"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
