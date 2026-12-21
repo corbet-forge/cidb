@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Global build jobserver daemon.
+
+Holds two GNU-make-style jobserver FIFOs open for ever (a FIFO's tokens vanish when no process has it open):
+  $XDG_RUNTIME_DIR/cmty-jobserver     CMTY_JOBS tokens (default 26), critical + normal runs
+  $XDG_RUNTIME_DIR/cmty-jobserver-bg  CMTY_JOBS_BG tokens (default 12), background runs (raised: 4 starved the work-ahead lanes while cores under the slice cap sat idle; CPUWeight 25 still yields to critical and normal)
+Tokens held by a killed cargo are lost; whenever no cmty-run-* unit and no slow-runner is active the pools are drained and
+refilled to their size, so leaks heal as soon as the machine is idle. Run as the user service cmty-jobserver.service.
+"""
+import os, subprocess, sys, time
+
+RT = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+POOLS = {
+    os.path.join(RT, "cmty-jobserver"): int(os.environ.get("CMTY_JOBS", "26")),
+    os.path.join(RT, "cmty-jobserver-bg"): int(os.environ.get("CMTY_JOBS_BG", "12")),
+}
+
+
+def drain(fd):
+    n = 0
+    try:
+        while True:
+            b = os.read(fd, 4096)
+            if not b:
+                break
+            n += len(b)
+    except BlockingIOError:
+        pass
+    return n
+
+
+def active_runs():
+    out = subprocess.run(
+        ["systemctl", "--user", "list-units", "--state=active", "--no-legend", "--plain", "cmty-run-*", "slow-runner.service"],
+        capture_output=True, text=True).stdout
+    return len([l for l in out.splitlines() if l.strip()])
+
+
+fds = {}
+for path, size in POOLS.items():
+    if not os.path.exists(path):
+        os.mkfifo(path, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    drain(fd)
+    os.write(fd, b"+" * size)
+    fds[path] = fd
+print("jobserver ready:", {p: s for p, s in POOLS.items()}, flush=True)
+
+def held_tokens():
+    """Tokens in use per pool: every running job of a cargo attached to the pool, minus its implicit token.
+
+    The idle-only heal never ran on a busy day (16 lanes keep some cmty-run-* unit active), so tokens lost by
+    killed cargos accumulated until one rustc ran on the whole host."""
+    held = {path: 0 for path in POOLS}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                if f.read().strip() != "cargo":
+                    continue
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = f.read().split(b"\0")
+            with open(f"/proc/{pid}/task/{pid}/children") as f:
+                jobs = len(f.read().split())
+        except OSError:
+            continue
+        for var in env:
+            if var.startswith(b"CARGO_MAKEFLAGS=") or var.startswith(b"MAKEFLAGS="):
+                auth = var.split(b"fifo:", 1)[-1].split(b" ", 1)[0].decode(errors="replace")
+                if auth in held:
+                    held[auth] += max(0, jobs - 1)
+                    break
+    return held
+
+
+idle_ticks = 0
+short_ticks = {path: 0 for path in POOLS}
+while True:
+    time.sleep(15)
+    if active_runs() == 0:
+        idle_ticks += 1
+    else:
+        idle_ticks = 0
+    if idle_ticks >= 2:  # idle for >= 30 s: nobody can be holding a token
+        for path, fd in fds.items():
+            have = drain(fd)
+            os.write(fd, b"+" * POOLS[path])
+            if have != POOLS[path]:
+                print(f"healed {path}: {have} -> {POOLS[path]}", flush=True)
+        continue
+    # Busy: free + held must equal the pool size. A shortfall seen on two ticks in a row (30 s, longer than the
+    # gap between a cargo taking a token and spawning its job) is a leak; put exactly the missing tokens back.
+    held = held_tokens()
+    for path, fd in fds.items():
+        free = drain(fd)
+        missing = POOLS[path] - free - held[path]
+        short_ticks[path] = short_ticks[path] + 1 if missing > 0 else 0
+        back = free + (missing if short_ticks[path] >= 2 else 0)
+        if back:
+            os.write(fd, b"+" * back)
+        if back > free:
+            print(f"healed {path}: {missing} leaked token(s) returned (free {free}, held {held[path]})", flush=True)
+            short_ticks[path] = 0

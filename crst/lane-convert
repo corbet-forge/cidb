@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+CRST_ROOT=${CRST_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)}; CRST_SCRATCH=${CRST_SCRATCH:-$HOME/.local/state/crst}; export CRST_ROOT CRST_SCRATCH
+# lane-convert <lane>: replace the symlinks into the shared ws of an existing lane with read-only views
+# (never edit a running lane's tree: stop its builds first). Needs an xtask built after the wsguard change.
+set -eu
+lane="$1"; ws="$CRST_SCRATCH/$lane/ws"
+x="${XTASK:-$(ls "$CRST_SCRATCH/$lane/target/debug/xtask" 2>/dev/null || true)}"
+[ -x "$x" ] || { echo "lane-convert: no xtask binary; set XTASK=<path>" >&2; exit 1; }
+# run from the root checkout (it holds repos.toml); the lane marker lists the lane's own repos
+cd "$CRST_SCRATCH/ws/cmeet" && exec "$x" lane "$lane" --dir "$ws"

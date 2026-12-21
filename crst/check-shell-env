@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# check-shell-env: the CI check-shell's environment for a lane build, evaluated ONCE per shell content and cached
+# (the glibc split).
+# Usage: check-shell-env --shell <file.nix>          the ONE check-shell (ds-oneshell: the shell definition of the ccid
+#                                                    channel), evaluated exactly as CI's `nix-shell <file>` sees it
+#        check-shell-env <workspace root> [repo ...]  today's fallback: the union of the repos' .ci/check-shell.nix files
+#   Prints the path of a bash file to SOURCE. CMTY_CHECK_SHELL_FILE=<file> makes the second form behave like the first.
+#
+# Why: kache keys every LINKED unit (bins, test harnesses, proc-macros, build scripts) on the C toolchain it probes
+# (`cc --version`, the CRT objects `cc -print-file-name` finds, `getconf GNU_LIBC_VERSION`, the linker file) and every
+# -sys rlib on the `-L native=` paths its build script prints. CI runs cargo inside `nix-shell .ci/check-shell.nix`
+# (run-cached.sh), so a lane only shares those units with CI when it uses the SAME C toolchain AND the same native
+# libraries. Half of it (the toolchain without the libraries) is what broke the lanes 
+# (`cannot find -lssl`, `GLIBC_PRIVATE`): this file is all of the shell or nothing, never mixed with /usr/lib.
+#
+# The union of the repos' shells (mkShell inputsFrom, plus the shells' own upper-case environment attributes such as
+# BB_LIB_DIR; every check-shell pins the same nixpkgs, checked here) is evaluated with `nix print-dev-env` into
+# ${XDG_CACHE_HOME:-~/.cache}/cmty-build/check-shell/<key>.sh, key = sha256 of the generator version and the shells'
+# contents (each shell plus the ./sibling files it reads; each pins nixpkgs by URL + sha256, so the content IS the
+# lock). Sourcing the cached file costs no nix evaluation. An indirect GC root (<key>.root, the shell's inputDerivation)
+# keeps every input in the store. Removed from print-dev-env's output: the per-source `mktemp -d` that it turns into
+# TMPDIR (one leaked /tmp dir per build, and the lane would lose its own TMPDIR).
+set -euo pipefail
+GEN=4
+usage="usage: check-shell-env --shell <file.nix> | <workspace root> [repo ...]"
+files=(); single=""
+if [ "${1:-}" = --shell ]; then single="${2:?$usage}"
+elif [ -n "${CMTY_CHECK_SHELL_FILE:-}" ]; then single="$CMTY_CHECK_SHELL_FILE"
+fi
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/cmty-build/check-shell"
+if [ -n "$single" ]; then
+    [ -f "$single" ] || { echo "check-shell-env: no shell file $single" >&2; exit 2; }
+    files=("$single")
+else
+    root="${1:?$usage}"; shift
+    if [ $# -gt 0 ]; then
+        for r in "$@"; do [ -f "$root/$r/.ci/check-shell.nix" ] && files+=("$root/$r/.ci/check-shell.nix"); done
+    else
+        for f in "$root"/*/.ci/check-shell.nix; do [ -f "$f" ] && files+=("$f"); done
+    fi
+fi
+[ ${#files[@]} -gt 0 ] || { echo "check-shell-env: no .ci/check-shell.nix under $root" >&2; exit 2; }
+
+siblings() { grep -oE '\./[A-Za-z0-9._-]+' "$1" | sort -u | while read -r s; do [ -f "$(dirname "$1")/$s" ] && echo "$s"; done; }
+content_hash() { { cat "$1"; for s in $(siblings "$1"); do echo "== $s"; cat "$(dirname "$1")/$s"; done; } | sha256sum | cut -c1-64; }
+# Content-addressed, deduplicated, ordered by hash: the workspace's order or paths never change the key.
+mapfile -t uniq < <(for f in "${files[@]}"; do printf '%s %s\n' "$(content_hash "$f")" "$f"; done | sort -u -k1,1)
+key=$( { echo "gen $GEN"; for l in "${uniq[@]}"; do echo "${l%% *}"; done; } | sha256sum | cut -c1-24)
+out="$cache/$key.sh"
+if [ -s "$out" ] && [ -e "$cache/$key.root" ]; then echo "$out"; exit 0; fi
+
+mkdir -p "$cache"
+work=$(mktemp -d "$cache/.gen-$key.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+if [ ${#uniq[@]} = 1 ]; then
+    # ONE shell: evaluated as it is (CI enters exactly this file with nix-shell); no pin check, no wrapper.
+    f="${uniq[0]#* }"; cp -- "$f" "$work/union.nix"
+    for s in $(siblings "$f"); do cp -- "$(dirname "$f")/$s" "$work/$s"; done
+    url="(the shell's own pin)"
+else
+    # One pin: every shell names the same nixpkgs tarball (infra checks/ci-toolchain.nix holds the expected revision).
+    pins=$(for l in "${uniq[@]}"; do f="${l#* }"
+        printf '%s %s\n' "$(grep -oE 'https://github.com/NixOS/nixpkgs/archive/[0-9a-f]{40}\.tar\.gz' "$f" | sort -u | tr '\n' ' ')" \
+                         "$(grep -oE 'sha256-[A-Za-z0-9+/=]+' "$f" | sort -u | tr '\n' ' ')"; done | sort -u)
+    if [ "$(printf '%s\n' "$pins" | grep -c .)" != 1 ] || [ "$(printf '%s' "$pins" | wc -w)" != 2 ]; then
+        echo "check-shell-env: the shells do not pin exactly one nixpkgs:" >&2; printf '%s\n' "$pins" >&2; exit 2
+    fi
+    url=$(printf '%s' "$pins" | awk '{print $1}'); sha=$(printf '%s' "$pins" | awk '{print $2}')
+    i=0; imports=""
+    for l in "${uniq[@]}"; do
+        f="${l#* }"; mkdir -p "$work/s$i"; cp -- "$f" "$work/s$i/check-shell.nix"
+        for s in $(siblings "$f"); do cp -- "$(dirname "$f")/$s" "$work/s$i/$s"; done
+        imports="$imports (import ./s$i/check-shell.nix { inherit pkgs; })"; i=$((i + 1))
+    done
+    {
+        echo "# Generated by check-shell-env (gen $GEN): the union of ${#uniq[@]} cmtymeet check-shells at one nixpkgs pin."
+        echo "# inputsFrom merges inputs and shellHooks; the shells' own upper-case environment attributes (BB_LIB_DIR, ...)"
+        echo "# are merged here, and two shells giving one name different values is an evaluation error."
+        echo "let"
+        echo "  pkgs = import (builtins.fetchTarball { url = \"$url\"; sha256 = \"$sha\"; }) {};"
+        echo "  lib = pkgs.lib;"
+        echo "  shells = [$imports ];"
+        echo '  envOf = s: lib.filterAttrs (n: _: builtins.match "[A-Z][A-Z0-9_]*" n != null) s.drvAttrs;'
+        echo '  merge = acc: s: acc // lib.mapAttrs (n: v: if acc ? ${n} && acc.${n} != v'
+        echo '    then throw "check-shell-env: ${n} differs between the shells" else v) (envOf s);'
+        echo "in pkgs.mkShell ((builtins.foldl' merge {} shells) // { inputsFrom = shells; })"
+    } >"$work/union.nix"
+fi
+# print-dev-env bakes "<cwd>/outputs/out" into $out, $prefix and NIX_LDFLAGS (`-rpath <cwd>/outputs/out/lib`); CI's
+# `nix-shell` has the shell derivation's own store path there. Evaluate in $work and put the store path back, so every
+# linked binary carries CI's RUNPATH and the file never depends on where it was generated.
+(cd "$work" && nix print-dev-env --file "$work/union.nix") >"$work/raw.sh"
+shell_out=$(nix eval --raw --file "$work/union.nix" outPath)
+sed -i "s|$work/outputs/out|$shell_out|g" "$work/raw.sh"
+if grep -q "$work" "$work/raw.sh"; then echo "check-shell-env: generation path left in the environment" >&2; exit 2; fi
+nix build --file "$work/union.nix" inputDerivation --out-link "$cache/$key.root" >/dev/null
+{
+    echo "# check-shell-env gen $GEN key $key, $(date -Is); nixpkgs $url"
+    for l in "${uniq[@]}"; do echo "#   ${l%% *}  ${l#* }"; done
+    grep -vE '^export (NIX_BUILD_TOP|TMP|TMPDIR|TEMP|TEMPDIR)=' "$work/raw.sh"
+} >"$work/env.sh"
+if grep -q 'mktemp -d -t nix-shell' "$work/env.sh"; then echo "check-shell-env: print-dev-env output changed shape (TMPDIR line)" >&2; exit 2; fi
+cp -- "$work/union.nix" "$cache/$key.nix"
+mv -f -- "$work/env.sh" "$out"
+echo "$out"

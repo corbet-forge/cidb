@@ -1,0 +1,15 @@
+# crst settings: environment variables, one KEY=value per line (no quotes, no expansion). Copy this file to
+# ~/.config/crst/settings (the systemd units read it) or load it into a shell with:  set -a; . ./settings; set +a
+# Every value below is an invented example.
+
+# Root of the lane state: <lane>/target, logs, ws, tmp, STATE, ws/cmeet, sccache, xtask-bin, measure4.jsonl, capacity.
+CRST_SCRATCH=/var/lib/builder/crst
+
+# Name of this machine's directory below /caches/workspaces in the prepared caches layout.
+CRST_HOST_NAME=buildbox1
+
+# Directory of the credential-sandbox shims that build-env.sh puts first on PATH (unset = none).
+CRST_CSANDBOX_SHIMS=/opt/sandbox/shims
+
+# The crst directory itself; only needed when build-env.sh is sourced from a shell other than bash.
+CRST_ROOT=/opt/crst

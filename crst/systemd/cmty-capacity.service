@@ -1,0 +1,7 @@
+[Unit]
+Description=cmtymeet capacity sample (CPU, our lanes, swap, RAM, disk, land queue)
+
+[Service]
+EnvironmentFile=-%h/.config/crst/settings
+Type=oneshot
+ExecStart=%h/.local/share/crst/cmty-capacity sample

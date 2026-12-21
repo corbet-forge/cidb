@@ -1,0 +1,12 @@
+[Unit]
+Description=cmtymeet global build jobserver (FIFO token pools shared by every cbuild lane)
+
+[Service]
+EnvironmentFile=-%h/.config/crst/settings
+ExecStart=%h/.local/share/crst/cmty-jobserverd
+Restart=always
+RestartSec=2
+Nice=-0
+
+[Install]
+WantedBy=default.target

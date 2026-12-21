@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""xtask-bin: build cmeet's xtask ONCE per source tree and run the prebuilt binary.
+
+Before: cbuild ran `cargo xtask` (= `cargo run --release` of tools/xtask) for every call, in ~60 per-lane target dirs
+(15.9 GB of target-xtask dirs, ~230 cargo start-ups a day; the evaluation notes/tooldiag.md row 7).
+Now: one content-addressed binary per key under $CRST_SCRATCH/xtask-bin/<key>/xtask, built once, exec'd directly.
+
+Key: <tree>-<16 hex>
+  tree   `git rev-parse HEAD:tools/xtask` of the cmeet checkout; with uncommitted changes under tools/xtask the tree of the
+         WORKING files (a temporary index; a lane that edits xtask runs its own edit, as `cargo run` did)
+  hex    sha256 of the files outside tools/xtask that its sources include (today ci/update-our-crates.sh; found by scanning
+         the include_*! literals, proven complete by the build's dep-info, which refuses to cache an uncovered input), the
+         toolchain line (`rustc -vV` + `cargo -V`, the same line as xtask's own toolchain_id) and the profile
+         digest (the cargo config chain the build reads: $CARGO_HOME/config.toml, the files it includes - the fleet profile -
+         and cmeet's .cargo/config.toml). A compiler or profile change therefore builds a new binary.
+Build: under a lock ($CRST_SCRATCH/xtask-bin/.lock): export the tree into .src/tools/xtask (cmeet's .cargo/config.toml
+  beside it), `cargo run --locked --quiet --manifest-path tools/xtask/Cargo.toml --release` (exactly the alias) with one
+  shared target dir (.target) and a capture runner instead of the program, copy the binary into a stage dir, rename the
+  stage to <key> (atomic: a reader sees a complete dir or none). Key dirs unused for 14 days are removed after a build.
+Environment: the runner records what cargo puts into the environment of the program it runs (CARGO, CARGO_MANIFEST_DIR,
+  CARGO_PKG_*, LD_LIBRARY_PATH entries, ...). `run` applies exactly that, with the build's paths replaced by the ones
+  `cargo xtask` uses today (<cmeet>/tools/xtask and its target dir), so xtask sees the same arguments and environment as
+  under `cargo xtask`. One deliberate difference: cbuild no longer exports CARGO_TARGET_DIR=<lane>/target-xtask (it only
+  ever served the xtask build; xtask's own cargo calls pass --target-dir).
+
+Usage:
+  xtask-bin key  <cmeet dir>                                  print the key
+  xtask-bin path <cmeet dir>                                  build when missing, print the binary path
+  xtask-bin run  <cmeet dir> [--today-target DIR] -- ARGS...  build when missing, exec it (cwd unchanged)
+Root: $CMTY_XTASK_BIN_ROOT or $CRST_SCRATCH/xtask-bin. Test: test_xtask_bin.py.
+"""
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None
+
+KEEP_DAYS = 14
+LIST_VARS = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "PATH")
+
+
+def root_dir():
+    return os.environ.get("CMTY_XTASK_BIN_ROOT") or os.path.join(os.environ.get("CRST_SCRATCH") or os.path.expanduser("~/.local/state/crst"), "xtask-bin")
+
+
+def git(cmeet, *args, env=None):
+    # GIT_OPTIONAL_LOCKS=0: `git status` must not refresh (write) the index of a checkout we only read (the shared ws).
+    env = dict(env if env is not None else os.environ, GIT_OPTIONAL_LOCKS="0")
+    return subprocess.run(["git", "-C", cmeet, *args], capture_output=True, text=True, env=env)
+
+
+def tree_id(cmeet):
+    """The tools/xtask tree of the checkout: HEAD's when clean, else the tree of the working files."""
+    st = git(cmeet, "status", "--porcelain", "--untracked-files=all", "--", "tools/xtask")
+    if st.returncode != 0:
+        raise SystemExit(f"xtask-bin: git status in {cmeet}: {st.stderr.strip()}")
+    if not st.stdout.strip():
+        r = git(cmeet, "rev-parse", "HEAD:tools/xtask")
+        if r.returncode != 0:
+            raise SystemExit(f"xtask-bin: {cmeet}: no tools/xtask at HEAD: {r.stderr.strip()}")
+        return r.stdout.strip()
+    # Uncommitted changes: hash the working files through a throwaway index (the repo's own index is not touched).
+    fd, idx = tempfile.mkstemp(prefix="xtask-bin-index-")
+    os.close(fd)
+    try:
+        env = dict(os.environ, GIT_INDEX_FILE=idx)
+        for args in (("read-tree", "HEAD"), ("add", "-A", "--", "tools/xtask")):
+            r = git(cmeet, *args, env=env)
+            if r.returncode != 0:
+                raise SystemExit(f"xtask-bin: git {' '.join(args)}: {r.stderr.strip()}")
+        r = git(cmeet, "write-tree", "--prefix=tools/xtask/", env=env)
+        if r.returncode != 0:
+            raise SystemExit(f"xtask-bin: git write-tree: {r.stderr.strip()}")
+        return r.stdout.strip()
+    finally:
+        os.unlink(idx)
+
+
+def toolchain_line(rustc_out, cargo_out):
+    """xtask's toolchain_line: both outputs, trimmed non-empty lines joined by '; '; 'unavailable' when one is missing."""
+    if rustc_out is None or cargo_out is None:
+        return "unavailable"
+    return "; ".join(l.strip() for l in (rustc_out + "\n" + cargo_out).splitlines() if l.strip())
+
+
+def toolchain_id(cmeet):
+    def run(prog, arg):
+        try:
+            o = subprocess.run([prog, arg], capture_output=True, text=True, cwd=cmeet, stdin=subprocess.DEVNULL)
+        except OSError:
+            return None
+        return o.stdout if o.returncode == 0 else None
+    return toolchain_line(run("rustc", "-vV"), run("cargo", "-V"))
+
+
+def config_chain(cmeet):
+    """The cargo config files the build reads, in order: CARGO_HOME's config.toml, its includes, cmeet's .cargo/config.toml."""
+    home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+    out = []
+
+    def add(path):
+        if not os.path.isfile(path) or path in out:
+            return
+        out.append(path)
+        if tomllib is None:
+            return
+        try:
+            with open(path, "rb") as f:
+                inc = tomllib.load(f).get("include", [])
+        except (OSError, ValueError):
+            return
+        for i in inc if isinstance(inc, list) else [inc]:
+            p = i.get("path") if isinstance(i, dict) else i
+            if isinstance(p, str):
+                add(os.path.normpath(os.path.join(os.path.dirname(path), p)))
+
+    add(os.path.join(home, "config.toml"))
+    add(os.path.join(cmeet, ".cargo", "config.toml"))
+    return out
+
+
+def profile_digest(files):
+    h = hashlib.sha256()
+    for p in files:
+        with open(p, "rb") as f:
+            data = f.read()
+        h.update(os.path.basename(p).encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\0")
+    return h.hexdigest()
+
+
+INCLUDE_RE = re.compile(r'\binclude(?:_str|_bytes)?!\(\s*"([^"\\]+)"\s*\)')
+
+
+def blob_id(data):
+    """git's object id of a blob with this content."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def external_inputs(cmeet):
+    """Files OUTSIDE tools/xtask that xtask's sources include (include_str!/include_bytes!/include! with a literal path, resolved
+    against the including file): [(path relative to cmeet, content or None)]. They are part of the key and of the build's export;
+    the build's dep-info proves afterwards that nothing else outside tools/xtask was read."""
+    cm = os.path.realpath(cmeet)
+    xt = os.path.join(cm, "tools", "xtask")
+    found = {}
+    for dirpath, dirs, names in os.walk(os.path.join(xt, "src")):
+        for n in names:
+            if not n.endswith(".rs"):
+                continue
+            f = os.path.join(dirpath, n)
+            try:
+                text = open(f, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            for m in INCLUDE_RE.finditer(text):
+                t = os.path.normpath(os.path.join(dirpath, m.group(1)))
+                if t == xt or t.startswith(xt + os.sep) or not t.startswith(cm + os.sep):
+                    continue
+                rel = os.path.relpath(t, cm)
+                try:
+                    found[rel] = open(t, "rb").read()
+                except OSError:
+                    found[rel] = None
+    return sorted(found.items())
+
+
+def make_key(tree, toolchain, profile, externals=()):
+    ext = "".join(f"\0ext={rel}:{blob_id(data) if data is not None else 'missing'}" for rel, data in externals)
+    h = hashlib.sha256(f"xtask-bin v1\0toolchain={toolchain}\0profile={profile}{ext}".encode()).hexdigest()
+    return f"{tree}-{h[:16]}"
+
+
+def key_of(cmeet):
+    files = config_chain(cmeet)
+    ext = external_inputs(cmeet)
+    return make_key(tree_id(cmeet), toolchain_id(cmeet), profile_digest(files), ext), files, ext
+
+
+def dep_info_paths(text):
+    """The dependency paths of a cargo dep-info file (`out: dep dep ...`, spaces escaped as `\\ `)."""
+    out = []
+    for line in text.splitlines():
+        if ":" not in line or line.startswith("#"):
+            continue
+        rest = line.split(": ", 1)[1] if ": " in line else ""
+        cur, i = "", 0
+        while i < len(rest):
+            c = rest[i]
+            if c == "\\" and i + 1 < len(rest) and rest[i + 1] == " ":
+                cur += " "
+                i += 2
+                continue
+            if c == " ":
+                if cur:
+                    out.append(cur)
+                cur = ""
+            else:
+                cur += c
+            i += 1
+        if cur:
+            out.append(cur)
+    return out
+
+
+def uncovered_inputs(deps, src, externals):
+    """Dependencies inside the export `src` that neither the tools/xtask tree nor the declared external inputs cover."""
+    xt = os.path.join(src, "tools", "xtask") + os.sep
+    ext = {os.path.join(src, rel) for rel, _ in externals}
+    return [d for d in deps if d.startswith(src + os.sep) and not d.startswith(xt) and d not in ext]
+
+
+def env_delta(base, seen):
+    """What cargo added to the environment of the program it ran: {name: ["set", value] | ["prefix", value] | ["unset"]}."""
+    d = {}
+    for k, v in seen.items():
+        b = base.get(k)
+        if b == v:
+            continue
+        if b and k in LIST_VARS and v.endswith(os.pathsep + b):
+            d[k] = ["prefix", v[: -len(os.pathsep + b)]]
+        else:
+            d[k] = ["set", v]
+    for k in base:
+        if k not in seen:
+            d[k] = ["unset"]
+    return d
+
+
+def apply_delta(env, delta, subst):
+    """env with the delta applied; every build path in `subst` replaced by the path `cargo xtask` would use today."""
+    def fix(v):
+        for old, new in subst:
+            v = v.replace(old, new)
+        return v
+    out = dict(env)
+    for k, op in delta.items():
+        # cargo hands its jobserver to the program. The fleet's is a named FIFO (the same path for every call); descriptors of a
+        # jobserver cargo made for the build call itself do not exist in a later process, so the caller's value stays then.
+        if k in ("CARGO_MAKEFLAGS", "MAKEFLAGS") and op[0] == "set" and "fifo:" not in op[1]:
+            continue
+        if op[0] == "unset":
+            out.pop(k, None)
+        elif op[0] == "prefix":
+            out[k] = fix(op[1]) + (os.pathsep + out[k] if out.get(k) else "")
+        else:
+            out[k] = fix(op[1])
+    return out
+
+
+def host_triple():
+    o = subprocess.run(["rustc", "-vV"], capture_output=True, text=True)
+    for l in o.stdout.splitlines():
+        if l.startswith("host:"):
+            return l.split(":", 1)[1].strip()
+    raise SystemExit("xtask-bin: no host triple from rustc -vV")
+
+
+def gc(root, keep):
+    cut = time.time() - KEEP_DAYS * 86400
+    for n in os.listdir(root):
+        p = os.path.join(root, n)
+        if n.startswith(".") or n == keep or not os.path.isdir(p):
+            continue
+        try:
+            if os.stat(p).st_mtime < cut:
+                shutil.rmtree(p)
+                print(f"xtask-bin: removed {p} (unused for {KEEP_DAYS} days)", file=sys.stderr)
+        except OSError:
+            pass
+
+
+def build(cmeet, key, files, externals):
+    root = root_dir()
+    final = os.path.join(root, key)
+    if os.path.isfile(os.path.join(final, "xtask")):
+        return final
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, ".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if os.path.isfile(os.path.join(final, "xtask")):
+            return final
+        tree = key.split("-", 1)[0]
+        src = os.path.join(root, ".src")
+        target = os.path.join(root, ".target")
+        stage = os.path.join(root, f".stage-{key}-{os.getpid()}")
+        try:
+            shutil.rmtree(src, ignore_errors=True)
+            os.makedirs(os.path.join(src, "tools", "xtask"))
+            os.makedirs(stage)
+            arch = subprocess.Popen(["git", "-C", cmeet, "archive", "--format=tar", tree], stdout=subprocess.PIPE)
+            tar = subprocess.run(["tar", "-x", "-C", os.path.join(src, "tools", "xtask")], stdin=arch.stdout)
+            arch.stdout.close()
+            if arch.wait() != 0 or tar.returncode != 0:
+                raise SystemExit(f"xtask-bin: exporting tree {tree} from {cmeet} failed")
+            for rel, data in externals:
+                if data is not None:
+                    os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
+                    with open(os.path.join(src, rel), "wb") as f:
+                        f.write(data)
+            cfg = os.path.join(cmeet, ".cargo", "config.toml")
+            if os.path.isfile(cfg):
+                os.makedirs(os.path.join(src, ".cargo"))
+                shutil.copyfile(cfg, os.path.join(src, ".cargo", "config.toml"))
+            envfile = os.path.join(stage, "cargo-env.json")
+            runner = json.dumps([sys.executable, os.path.abspath(__file__), "capture-env", envfile])
+            base = dict(os.environ)
+            cmd = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "tools/xtask/Cargo.toml", "--release",
+                   "--target-dir", target, "--config", f"target.{host_triple()}.runner={runner}", "--"]
+            t0 = time.monotonic()
+            rc = subprocess.call(cmd, cwd=src, env=base)
+            if rc != 0 or not os.path.isfile(envfile):
+                raise SystemExit(f"xtask-bin: building xtask (tree {tree}) failed: cargo exit {rc}")
+            with open(envfile) as f:
+                seen = json.load(f)
+            # Every source the build read inside the export must be covered by the key (tools/xtask tree + external inputs).
+            with open(os.path.join(target, "release", "xtask.d")) as f:
+                miss = uncovered_inputs(dep_info_paths(f.read()), src, externals)
+            if miss:
+                raise SystemExit(f"xtask-bin: the build read files the key does not cover: {miss}; not cached")
+            shutil.copy2(os.path.join(target, "release", "xtask"), os.path.join(stage, "xtask"))
+            meta = {
+                "key": key, "tree": tree, "toolchain": toolchain_id(cmeet), "config": files,
+                "built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "from": os.path.abspath(cmeet),
+                "build_s": round(time.monotonic() - t0, 1),
+                "manifest_dir": os.path.join(src, "tools", "xtask"), "target_dir": target,
+                "env": env_delta(base, seen["env"]),
+            }
+            os.unlink(envfile)
+            with open(os.path.join(stage, "meta.json"), "w") as f:
+                json.dump(meta, f, indent=1)
+            os.rename(stage, final)
+            print(f"xtask-bin: built {final} ({meta['build_s']} s)", file=sys.stderr)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+            shutil.rmtree(src, ignore_errors=True)
+        gc(root, key)
+    return final
+
+
+def run(cmeet, today_target, args):
+    key, files, ext = key_of(cmeet)
+    d = build(cmeet, key, files, ext)
+    try:
+        os.utime(d)  # marks it used (gc)
+    except OSError:
+        pass
+    with open(os.path.join(d, "meta.json")) as f:
+        meta = json.load(f)
+    mdir = os.path.join(os.path.abspath(cmeet), "tools", "xtask")
+    subst = [(meta["manifest_dir"], mdir), (meta["target_dir"], today_target or os.path.join(mdir, "target"))]
+    env = apply_delta(os.environ, meta["env"], subst)
+    exe = os.path.join(d, "xtask")
+    os.execve(exe, [os.path.join(today_target or os.path.join(mdir, "target"), "release", "xtask"), *args], env)
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "capture-env":
+        # cargo's runner: <envfile> <binary> [args]; record the environment cargo gives the program, run nothing.
+        with open(argv[1], "w") as f:
+            json.dump({"env": dict(os.environ), "argv": argv[2:]}, f)
+        return 0
+    if len(argv) >= 2 and argv[0] in ("key", "path"):
+        if argv[0] == "key":
+            print(key_of(argv[1])[0])
+        else:
+            key, files, ext = key_of(argv[1])
+            print(os.path.join(build(argv[1], key, files, ext), "xtask"))
+        return 0
+    if len(argv) >= 3 and argv[0] == "run":
+        cmeet, rest, today = argv[1], argv[2:], None
+        if rest[:1] == ["--today-target"]:
+            today, rest = rest[1], rest[2:]
+        if rest[:1] != ["--"]:
+            raise SystemExit("xtask-bin: usage: xtask-bin run <cmeet> [--today-target DIR] -- ARGS...")
+        run(cmeet, today, rest[1:])
+    raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

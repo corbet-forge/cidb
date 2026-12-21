@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+CRST_ROOT=${CRST_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)}; CRST_SCRATCH=${CRST_SCRATCH:-$HOME/.local/state/crst}; export CRST_ROOT CRST_SCRATCH
+# cbuild: run cargo in the shared build environment, inside a CPU-capped slice, and print only what
+# matters.
+# Usage: cbuild <lane> <cargo subcommand> [cargo args...]
+#        cbuild <lane> xtask [xtask args...]        (cargo xtask; it passes its own target dir)
+#   Target dir: $CRST_SCRATCH/<lane>/target (as a flag, so the compile cache hits).
+#   CPU: every build runs in cmty-lanes.slice (all lanes together capped at 28 of 32 cores). Each
+#   build gets a quota of CBUILD_CPU_CORES cores (default 8; not a CARGO_* variable, which would change cache keys) and a weight from CMTY_PRIORITY:
+#   critical (400), normal (100, default) or background (25). No `nice`.
+#   Lifetime: every run is a unit named cmty-run-<lane>-<sub>-<time>-<pid> with RuntimeMaxSec (systemd stops the whole
+#   scope at the limit): 45 min for `run` and unknown subcommands (servers, toy runs), 2 h for build/check/test/clippy/
+#   doc/bench/xtask. Override per run: CMTY_RUN_MAX_SEC=<seconds>. The journey bot's reap-orphans.sh stops overdue ones.
+#   Output: errors, failing tests and test summaries; the full log stays in $CRST_SCRATCH/<lane>/logs/.
+set -o pipefail
+if [ $# -lt 2 ]; then
+    echo "usage: cbuild <lane> <cargo subcommand|xtask> [args...]" >&2
+    exit 2
+fi
+lane="$1"; shift
+sub="$1"; shift
+. "$CRST_ROOT/build-env.sh" || { echo "cbuild: build environment not ready (sccache is down); see above" >&2; exit 1; }
+case "${CMTY_PRIORITY:-normal}" in
+    critical) weight=400 ;;
+    background) weight=25 ;;
+    *) weight=100 ;;
+esac
+dir="$CRST_SCRATCH/$lane"
+# The credential sandbox (csandbox shims) binds $CRST_SCRATCH/$CSANDBOX_LANE read-write in addition to the lane it
+# derives from cwd, so a land run from the shared ws/cmeet still sees this lane's repos.
+export CSANDBOX_LANE="$lane"
+# cmsg's foyer test fixture is prebuilt into the shared $CRST_SCRATCH/ws-fixture/cmsg-<key>/ (tests/support/foyer_fixture.rs,
+# .ci/prepare-foyer-fixture.sh writes new ones there): source checkouts plus fixture build outputs, no credentials. Unseen,
+# every cmsg test that needs the foyer falls back to a nix-shell build inside the sandbox and fails.
+[ -d "$CRST_SCRATCH/ws-fixture" ] && CSANDBOX_LANE="$CSANDBOX_LANE,ws-fixture"
+# A smoke lane (journey-bot stack_smoke_lane: `smoke-<lane>`) keeps its target and logs in its own dir but builds the PARENT
+# lane's sources (its ws and patch table), so both are bound (csandbox takes a comma-separated list; vms).
+# The smoke runs dir (journey-bot smoke.sh SMR=$CRST_SCRATCH/smoke/runs/<run>) holds each run's patch-*.toml that the build
+# passes as `--config <file>`; unseen, cargo parses the path as a dotted key ("failed to parse value from --config"). Run data only.
+case "$lane" in smoke-?*)
+    [ -d "$CRST_SCRATCH/${lane#smoke-}" ] && CSANDBOX_LANE="$CSANDBOX_LANE,${lane#smoke-}"
+    [ -d "$CRST_SCRATCH/smoke" ] && CSANDBOX_LANE="$CSANDBOX_LANE,smoke"
+    export CSANDBOX_LANE ;;
+esac
+# A land may pre-verify as part of a BATCH of lands in the shared $CRST_SCRATCH/batch/ws (cmeet xtask land, CMEET_BATCH);
+# unseen, `cargo fmt --check` there fails with "manifest path …/batch/ws/<repo>/Cargo.toml does not exist". Bound only for `xtask land` calls; a batch is by nature shared between the lanes it combines.
+if [ "$sub" = xtask ] && [ -d "$CRST_SCRATCH/batch" ]; then
+    case " $* " in *" land "*|*" land") CSANDBOX_LANE="$CSANDBOX_LANE,batch"; export CSANDBOX_LANE ;; esac
+fi
+# CI's check-shell, DEFAULT ON since then: every lane build gets the C toolchain AND the native libraries of
+# the ONE check-shell all 68 repos and the runner use (ds-oneshell; CMTY_CHECK_SHELL_FILE overrides, else the lane's
+# .ci/check-shell.nix files, which are that one shell now), evaluated once and cached by check-shell-env. Never half of it.
+# Conditions met: kache release-identity keys (infra 739adb672), ds-oneshell, wild-cc M1-M3 (infra 59127dcf), and kache's
+# linker-identity memo fix (infra 7cbf4b8d5: 16 of 18 probe units equal the runner's, serde_derive included). Measured
+# (the evaluation notes/checkshell.md §6.3): a cold build in the shell costs 745 vs 1,407 CPU-s on the host (594 remote hits).
+# CMTY_CHECK_SHELL=0 builds with the host toolchain for one call.
+if [ "${CMTY_CHECK_SHELL:-1}" = 1 ]; then
+    # A lane without a workspace of its own (the smoke lanes `smoke-<lane>`, which build the toy stack from the lane's root)
+    # takes the ONE check-shell from the integration root: since ds-oneshell every repo's .ci/check-shell.nix is that same
+    # shell. Without this fallback every S3 smoke failed with "no .ci/check-shell.nix under …/smoke-<lane>/ws" .
+    # Plain glob test, never `compgen`: a land runs its nested cbuild with the outer check-shell env on PATH, so
+    # `#!/usr/bin/env bash` is nix's minimal bash, which has no compgen builtin; both guards were then silently false and
+    # every smoke evaluated the plain root (seen on a land of the cvfy repository).
+    has_shells() { local f; for f in "$1"/*/.ci/check-shell.nix; do [ -e "$f" ] && return 0; done; return 1; }
+    # The union a build needs is the integration root with the lane's OWN repos in place of the root's. A lane workspace
+    # also holds read-only views of every other repo at origin/<line>, but xtask refreshes those views only AFTER this
+    # evaluation, so a view can be stale: a cmeet land evaluated a 5.3.0 cvfy view
+    # minutes after cvfy main had moved to 5.2.1, and the union threw "BB_LIB_DIR differs between the shells". The root is
+    # synced by every land. A lane's own repo is a git checkout (worktree or clone); a view has no .git. A smoke lane
+    # `smoke-<lane>` has no workspace and builds its PARENT lane's repos (the patch table), so it overlays the parent's
+    # own repos the same way (the plain root broke every smoke once a landing lane changed a shell).
+    root="$CRST_SCRATCH/ws"
+    own_ws="$dir/ws"
+    case "$lane" in smoke-?*) has_shells "$own_ws" || own_ws="$CRST_SCRATCH/${lane#smoke-}/ws" ;; esac
+    cs_ws="$root"
+    if [ "$own_ws" != "$root" ] && has_shells "$own_ws"; then
+        view="$dir/.check-shell-view"; mkdir -p "$view"
+        find "$view" -mindepth 1 -maxdepth 1 -type l -delete
+        for r in "$root"/*/; do
+            [ -f "${r}.ci/check-shell.nix" ] && ln -sfn -- "${r%/}" "$view/$(basename "$r")"
+        done
+        for r in "$own_ws"/*/; do
+            [ -e "${r}.git" ] && [ -f "${r}.ci/check-shell.nix" ] && ln -sfn -- "${r%/}" "$view/$(basename "$r")"
+        done
+        cs_ws="$view"
+    fi
+    cse=$("$CRST_ROOT/check-shell-env" "$cs_ws") \
+        || { echo "cbuild: check-shell environment failed; see above" >&2; exit 1; }
+    _tmp="${TMPDIR:-}"; . "$cse" >/dev/null 2>&1; [ -n "$_tmp" ] && export TMPDIR="$_tmp"; unset _tmp
+    # wasm32 C code (ring, minicov, zstd, ...) needs the UNWRAPPED clang, exactly as CI's verify.sh legs run it (they
+    # prepend $CMSG_WASM_CLANG_BIN in a subshell). A lane whose shell union carries the nix clang WRAPPER first on PATH
+    # (stale .ci/check-shell.nix copies in the lane's ws) gets its hardening flags (-fzero-call-used-regs), which wasm32
+    # rejects. So: name the unwrapped compiler absolutely (cc-rs reads CC_wasm32_unknown_unknown
+    # only for wasm32 targets; native builds are untouched), and put it first on PATH only for a call that names the
+    # wasm32 target (minicov runs plain `clang`).
+    wasm_clang_bin=""
+    IFS=: read -ra _pp <<<"$PATH"
+    for _d in "${_pp[@]}"; do
+        case "$_d" in /nix/store/*-clang-[0-9]*-dev/bin) ;; /nix/store/*-clang-[0-9]*/bin) [ -x "$_d/clang" ] && { wasm_clang_bin="$_d"; break; } ;; esac
+    done
+    unset _pp _d
+    if [ -n "$wasm_clang_bin" ]; then
+        export CC_wasm32_unknown_unknown="$wasm_clang_bin/clang" CMSG_WASM_CLANG_BIN="$wasm_clang_bin" CMSG_WASM_CLANG="$wasm_clang_bin/clang"
+        case " $* " in *wasm32-unknown-unknown*) export PATH="$wasm_clang_bin:$PATH" ;; esac
+    fi
+fi
+# Build outputs: cache_layout.py decides (today: $dir itself; prepared: below /caches/cargo/targets, see its header). Logs and
+# STATE stay in $dir. In the caches layout cmeet's xtask gets the same directory (CMTY_LANE_BUILD_DIR) and the lane TMPDIR.
+ldir=$(python3 "$CRST_ROOT/cache_layout.py" lane-dir "$lane") || exit 2
+if [ "$(python3 "$CRST_ROOT/cache_layout.py" layout)" = caches ]; then
+    export CMTY_LANE_BUILD_DIR="$ldir" CMTY_LANE_TMP="$(python3 "$CRST_ROOT/cache_layout.py" tmp "$lane")"
+    mkdir -p "$ldir" "$CMTY_LANE_TMP"
+fi
+mkdir -p "$dir/logs"
+log="$dir/logs/cargo-$sub-$(date +%Y%m%d-%H%M%S).log"
+# A new lane target directory is seeded from the most similar warm one (ZFS block cloning; fail-safe to empty), so the
+# proc-macros and build scripts that sccache cannot cache are not compiled again.
+# OFF by default since then (kache caches those units now; target-seed exits unless CMTY_TARGET_SEED=1).
+case "$sub" in check|build|test|clippy|doc|bench|run) "$CRST_ROOT/target-seed" "$ldir/target" >>"$log" 2>&1 ;; esac
+case "$sub" in
+    check|build|test|clippy|doc|bench|xtask) maxsec=7200 ;;
+    *) maxsec=2700 ;;
+esac
+# A land is never wall-clock limited: its multi-repo push is not atomic, so a kill mid-push would leave main half-updated.
+land=""
+if [ "$sub" = xtask ]; then for a in "$@"; do [ "$a" = land ] && land=1; done; fi
+if [ -n "$land" ]; then maxsec=infinity; usub=land; else usub=$sub; maxsec="${CMTY_RUN_MAX_SEC:-$maxsec}"; fi
+unit="cmty-run-$lane-$usub-$(date +%Y%m%d-%H%M%S)-$$"
+scope=(systemd-run --user --scope --quiet --collect --unit="$unit" --slice=cmty-lanes.slice -p "RuntimeMaxSec=$maxsec"
+       -p "CPUWeight=$weight" -p "CPUQuota=$(( ${CBUILD_CPU_CORES:-8} * 100 ))%" -- "$CRST_ROOT/nothp")
+# Third-party dylib for lane test builds (cmty-dylib; Bevy's dynamic_linking, lanes only, opt-in CMTY_DYLIB=1 for now):
+# build the selection's dylib first (its own scope), then let cmty-dylib-wrap (in front of kache) link the test harnesses
+# against it. Any failure leaves the build exactly static, as without the switch.
+if [ "${CMTY_DYLIB:-}" = 1 ] && [ "$sub" = test ]; then
+    dscope=("${scope[@]}"); dscope[5]="--unit=$unit-dylib"
+    so=$("${dscope[@]}" python3 "$CRST_ROOT/cmty-dylib" prepare \
+        --target-dir "$ldir/target" -- "$@" 2>"${log%.log}-dylib.log" | sed -n 's/^CMTY_DYLIB_LIB=//p')
+    if [ -n "$so" ]; then
+        export CMTY_DYLIB_LIB="$so" CMTY_DYLIB_NEXT="${RUSTC_WRAPPER:-}"
+        export RUSTC_WRAPPER="$CRST_ROOT/cmty-dylib-wrap"
+    fi
+fi
+case "$sub" in
+    check|build|test|clippy|run|doc|bench)
+        "${scope[@]}" cargo "$sub" --target-dir "$ldir/target" --message-format short "$@" >"$log" 2>&1 ;;
+    xtask)
+        # xtask: run from the lane's own cmeet checkout (the alias lives in cmeet/.cargo/config.toml) and always
+        # give it the lane root, never the shared one.
+        lroot=""; xargs=(); have=""; want=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --root) have=1; want="$2"; shift; [ $# -gt 0 ] && shift ;;
+                --root=*) have=1; want="${1#--root=}"; shift ;;
+                *) xargs+=("$1"); shift ;;
+            esac
+        done
+        if [ -n "$have" ]; then
+            case "$want" in /*) cand="$want" ;; *) cand="$dir/$want" ;; esac
+            # An explicit root may be a lane workspace (.cmeet-lane), an integration root (.cmeet-integration) or a fresh
+            # root that is about to be synced (cmeet checkout, no marker yet: `xtask sync` writes the marker itself).
+            # Only an unnamed root is forced to be the lane's own workspace below; naming one is the caller's statement
+            # that it meant exactly this directory (slow-runner's slowws, the journey bot's shared ws).
+            if [ ! -f "$cand/.cmeet-lane" ] && [ ! -f "$cand/.cmeet-integration" ] && [ ! -d "$cand/cmeet" ]; then
+                echo "cbuild: --root $want is neither a lane workspace of $lane nor an integration root (no .cmeet-lane/.cmeet-integration marker and no cmeet checkout); refusing" >&2
+                exit 2
+            fi
+            lroot="$(cd "$cand" && pwd)"
+        else
+            for c in "$dir"/ws "$dir"/ws2 "$dir"/*/; do
+                if [ -f "${c%/}/.cmeet-lane" ]; then lroot="$(cd "$c" && pwd)"; break; fi
+            done
+            [ -n "$lroot" ] || { echo "cbuild: lane '$lane' has no .cmeet-lane marker under $dir; refusing (would fall back to the shared root)" >&2; exit 2; }
+        fi
+        [ -d "$lroot/cmeet" ] || { echo "cbuild: $lroot/cmeet missing; refusing" >&2; exit 2; }
+        echo "cbuild: xtask lane root $lroot" >"$log"
+        # xtask is built ONCE per tools/xtask tree (+ toolchain + profile) into $CRST_SCRATCH/xtask-bin/<key>/xtask and run
+        # directly, with the environment `cargo xtask` gives it (xtask-bin). Before: `cargo run
+        # --release` per call in ~60 per-lane target dirs. CMTY_XTASK_CARGO=1 goes back to `cargo xtask` for one call.
+        xbin="$CRST_ROOT/xtask-bin"
+        if [ -w "$lroot/cmeet" ] && [ -w "$lroot/cmeet/Cargo.lock" -o ! -e "$lroot/cmeet/Cargo.lock" ]; then
+            # the lane's own cmeet (its own tree: a lane that changes xtask runs its own binary)
+            if [ -n "${CMTY_XTASK_CARGO:-}" ]; then
+                cd "$lroot/cmeet" && "${scope[@]}" cargo xtask --root "$lroot" "${xargs[@]}" >>"$log" 2>&1
+            else
+                cd "$lroot/cmeet" && "${scope[@]}" python3 "$xbin" run "$lroot/cmeet" -- --root "$lroot" "${xargs[@]}" >>"$log" 2>&1
+            fi
+        else
+            # The lane does not own cmeet (read-only view): the shared root's xtask, read-only. Its binary
+            # comes from the shared xtask-bin store; nothing is written into ws, the views or a lane target-xtask dir.
+            echo "cbuild: cmeet is read-only in this lane; using the shared root's xtask" >>"$log"
+            if [ -n "${CMTY_XTASK_CARGO:-}" ]; then
+                cd "$CRST_SCRATCH/ws/cmeet" && CARGO_TARGET_DIR="$ldir/target-xtask" "${scope[@]}" cargo xtask --root "$lroot" "${xargs[@]}" >>"$log" 2>&1
+            else
+                cd "$CRST_SCRATCH/ws/cmeet" && "${scope[@]}" python3 "$xbin" run "$CRST_SCRATCH/ws/cmeet" --today-target "$ldir/target-xtask" -- --root "$lroot" "${xargs[@]}" >>"$log" 2>&1
+            fi
+        fi ;;
+    *)
+        "${scope[@]}" cargo "$sub" "$@" >"$log" 2>&1 ;;
+esac
+status=$?
+if [ "$sub" = xtask ]; then for a in "$@" "${xargs[@]}"; do [ "$a" = --status ] && { cat "$log"; break; }; done; fi
+grep -E 'error(\[|:)|^test result|FAILED|panicked|^failures:|^---- |breaks?[: ]|LANDED|refused' "$log" | head -60
+echo "cbuild: cargo $sub exit $status; full log: $log"
+exit $status
