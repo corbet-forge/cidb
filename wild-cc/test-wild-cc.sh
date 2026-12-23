@@ -87,7 +87,7 @@ if ! "$W" "@$T/long.args" 2> "$T/e.err"; then cat "$T/e.err" >&2; fail "6: respo
 [ "$(tail -1 "$WILD_CC_LOG" | cut -f2,7)" = "$(printf 'wild\trsp')" ] || fail "6: driver did not use a response file: $(tail -1 "$WILD_CC_LOG")"
 # 8: the thread cap reaches Wild: strace counts the clones of one link; the uncapped pool takes one per core.
 if command -v strace >/dev/null; then
-  clones() { WILD_CC_THREADS=$1 strace -f -qq -e trace=clone,clone3 -o "$T/st.$1" "$W" "$T/h.o" -o "$T/h.out" >/dev/null 2>&1 || true; grep -c 'clone' "$T/st.$1" || true; }
+  clones() { WILD_CC_THREADS=$1 strace -f -qq -e trace=clone,clone3 -o "$T/st.$1" "$W" "$T/h.o" -o "$T/h.out" -nodefaultlibs -lc -lgcc_s >/dev/null 2>&1 || true; grep -c 'clone' "$T/st.$1" || true; }
   printf 'int main(void){return 0;}\n' > "$T/h.c"; cc -c "$T/h.c" -o "$T/h.o" || fail "8: cc"
   c2=$(clones 2); c8=$(clones 8)
   [ "$c2" -lt "$c8" ] || fail "8: WILD_CC_THREADS has no effect on Wild's thread count ($c2 vs $c8 clones)"
