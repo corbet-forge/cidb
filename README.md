@@ -6,7 +6,7 @@
 
 The build letter of the forge family `cid`: compile and cross-compile, one build environment, one cache budget.
 
-The packages of this letter are the members of one Cargo workspace, each in a directory of its own, except `crst` and `cdgr`, which are directories without a crate.
+The packages of this letter are the members of one Cargo workspace, each in a directory of its own, except `crst`, `cdgr` and `wild-cc`, which are directories without a crate.
 
 | Package | Kind | What | Where |
 |---|---|---|---|
@@ -14,6 +14,7 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 | `cmnp` | library | The moon and proto adapter behind `ccid cached`: runs the declared checks of a repository with moon | [`cmnp/`](cmnp/README.md) (continued from the former repository `corbet-forge/cmnp`, whose history is part of this one) |
 | `cdgr` | Dagger module (Go) | The Dagger adapter for ccid: an execution layer beside moon; Dagger is kept and supported | [`cdgr/`](cdgr/README.md) (continued from the former repository `corbet-libre/cdgr`, whose history is part of this one) |
 | `crst` | shell and Python tools | The general Rust build environment: one shared compiler cache, one job budget and one credential-sandbox entry for parallel build lanes, with the cost of every command measured | [`crst/`](crst/README.md) (continued from the former repository `corbet-forge/crst`, whose history is part of this one) |
+| `wild-cc` | shell script | The Rust link driver of the build environment: Wild first, mold when Wild cannot link, rustc's own link last | [`wild-cc/`](wild-cc/README.md) |
 
 Each package keeps its own licence files in its directory. CI is declared once, in `.ci/ccid.toml`.
 

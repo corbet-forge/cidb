@@ -53,7 +53,13 @@ Offline stub suite (no `wild`, `mold`, or `rustc` required):
 bash wild-cc/wild-cc.test.sh
 ```
 
-Real-linker integration suite (requires `rustc`, `cc`, `readelf`, `wild`, and `mold`):
+Real-linker suite as CI runs it, on the script of this directory (requires `rustc`, `cc`, `readelf`, the unwrapped `wild`, `mold`, `ld.lld` and `strace` on `PATH`; a missing program or a skipped step fails):
+
+```bash
+bash wild-cc/test-wild-cc-links.sh
+```
+
+The same suite on an installed driver:
 
 ```bash
 WILD_CC=/path/to/installed/wild-cc bash wild-cc/test-wild-cc.sh

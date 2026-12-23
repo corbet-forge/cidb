@@ -18,6 +18,13 @@ workspace = true
 kind = "commands"
 commands = [["bash", "wild-cc/wild-cc.test.sh"]]
 
+# wild-cc with real links (rustc, cc, Wild, mold, rust-lld); strace counts the linker's threads. A missing program or a
+# skipped step fails the case. The linkers come from [runtime], the C compiler and rustc from the runner.
+[checks.wild-cc-links]
+kind = "commands"
+commands = [["bash", "wild-cc/test-wild-cc-links.sh"]]
+cache_tools = [["rustc", "-vV"], ["cc", "--version"], ["wild", "--version"], ["mold", "--version"], ["ld.lld", "--version"]]
+
 # crst: its own CI declared one check, the hermetic tests: the cache layout, the prebuilt xtask and the two sccache
 # wrappers (stub sccache, stub systemctl, private port). test-cmty-dylib.sh builds two small crates and
 # test-target-seed.sh needs a reflink-capable filesystem; both run by hand on a builder, never here.
@@ -33,9 +40,14 @@ commands = [
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test", "wild-cc", "crst-tests"]
+checks = ["test", "wild-cc", "wild-cc-links", "crst-tests"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+# Programs of the runtime's nixpkgs pin that the jobs need beyond the runner's own. The unwrapped linkers: a wrapped
+# Wild writes its own RUNPATH.
+[runtime]
+tools = ["wild-unwrapped", "mold-unwrapped", "lld", "binutils-unwrapped", "strace"]
 
 # The executor side of ccmp (`ccmp test`) runs on Windows: a cross compile of the package for it, no Windows execution.
 [checks.windows-compile]
