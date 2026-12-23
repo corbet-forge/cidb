@@ -12,8 +12,6 @@ Compile-only invocations (`-c`, `-S`, `-E`, `-M`, `-MM`, `-fsyntax-only`, or lin
 
 | Variable | Purpose |
 |---|---|
-| `WILD_CC_WILD_DIR` | Directory containing the unwrapped Wild binary named `ld` (defaults to the `@WILD_DIR@` placeholder). |
-| `WILD_CC_MOLD_DIR` | Directory containing `ld.mold` (defaults to the `@MOLD_DIR@` placeholder). |
 | `WILD_CC_FORCE_MOLD` | Set to `1` to skip Wild and link with mold first (silent on stderr when mold succeeds). |
 | `CMTY_WILD` | Compatibility alias: set to `0` for the same behavior as `WILD_CC_FORCE_MOLD=1`. |
 | `WILD_CC_THREADS` | Positive integer per-link thread cap for Wild (`--thread-count`) and mold (`--threads`). Defaults to `min(nproc, 8)`. |
@@ -27,7 +25,11 @@ Compile-only invocations (`-c`, `-S`, `-E`, `-M`, `-MM`, `-fsyntax-only`, or lin
 - `@WILD_DIR@` — path to a directory containing `ld` (symlink to the unwrapped Wild executable)
 - `@MOLD_DIR@` — path to a directory containing `ld.mold`
 
-Packagers substitute `@WILD_DIR@` and `@MOLD_DIR@` at install time while keeping runtime `WILD_CC_WILD_DIR` / `WILD_CC_MOLD_DIR` overrides working.
+Packagers substitute `@WILD_DIR@` and `@MOLD_DIR@` at install time. The environment does not override them.
+
+## Build caches
+
+A cache may key linked outputs (binaries, test harnesses, dylibs, proc macros, build scripts) on the content of the link driver: kache does from 2.3.0 on. The installed file then is part of the key. Every change to it, a comment or a substituted directory included, makes those outputs be built again once; rlib and rmeta units keep their keys, and Cargo itself does not relink an existing target directory. Hosts that are to share linked outputs need a byte-identical installed `wild-cc`.
 
 ## TSV log format
 

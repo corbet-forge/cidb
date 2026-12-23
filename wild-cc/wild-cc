@@ -38,8 +38,8 @@
 # while Wild links; a fallback prints exactly one line naming the stage that linked.
 set -uo pipefail
 
-wild_dir="${WILD_CC_WILD_DIR:-@WILD_DIR@}"
-mold_dir="${WILD_CC_MOLD_DIR:-@MOLD_DIR@}"
+wild_dir="@WILD_DIR@"
+mold_dir="@MOLD_DIR@"
 wild_linker="$wild_dir/ld"
 
 log_path() {

@@ -4,7 +4,6 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-DRIVER="$SCRIPT_DIR/wild-cc"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -93,6 +92,11 @@ esac
 exit 0
 EOF
 chmod +x "$TMP/cc"
+
+# The driver as a package installs it: the two placeholders replaced by the linker directories, in a new file.
+DRIVER="$TMP/wild-cc"
+sed -e "s|@WILD_DIR@|$TMP/wild|" -e "s|@MOLD_DIR@|$TMP/mold|" "$SCRIPT_DIR/wild-cc" >"$DRIVER"
+chmod +x "$DRIVER"
 
 unset CMTY_WILD WILD_CC_FORCE_MOLD WILD_CC_THREADS CC
 export WILD_CC_WILD_DIR="$TMP/wild"
