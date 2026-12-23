@@ -256,7 +256,8 @@ fn finish(
             std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
         }
         _ => {
-            std::fs::copy(src, dst)
+            // A later build into the same directory writes over this file.
+            crate::copy::file(src, dst)
                 .map_err(|e| fail(format!("{} -> {}: {e}", src.display(), dst.display())))?;
         }
     }

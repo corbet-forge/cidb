@@ -7,6 +7,7 @@
 
 pub mod build;
 pub mod bundle;
+mod copy;
 pub mod driver;
 pub mod elf;
 pub mod macho;

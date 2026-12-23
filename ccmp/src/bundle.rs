@@ -426,7 +426,8 @@ pub fn copy_tracked(top: &Path, paths: &[String], dst: &Path) -> Result<Vec<Stri
                 "{rel} is a submodule; a test bundle carries files only"
             )));
         } else {
-            std::fs::copy(&from, &to).map_err(|e| fail(format!("{rel}: {e}")))?;
+            // The build runs in this tree and may write its files again.
+            crate::copy::file(&from, &to).map_err(|e| fail(format!("{rel}: {e}")))?;
         }
         copied.push(rel);
     }
