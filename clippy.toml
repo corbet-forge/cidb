@@ -1,0 +1,6 @@
+# A copy made by the kernel may share its blocks with the source, and ZFS can fail when such a copy is written again.
+# A copy that is never written again says so with `#[allow(clippy::disallowed_methods, reason = "...")]`.
+disallowed-methods = [
+    { path = "std::fs::copy", reason = "a copy that shares blocks can fail on ZFS when written again: use ccmp's copy::file" },
+    { path = "std::io::copy", reason = "between two files it is the kernel's copy, which can fail on ZFS: read and write the bytes" },
+]

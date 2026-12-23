@@ -420,7 +420,7 @@ pub fn copy_tracked(top: &Path, paths: &[String], dst: &Path) -> Result<Vec<Stri
             #[cfg(unix)]
             std::os::unix::fs::symlink(std::fs::read_link(&from)?, &to)?;
             #[cfg(not(unix))]
-            std::fs::copy(&from, &to)?;
+            crate::copy::file(&from, &to)?;
         } else if m.is_dir() {
             return Err(fail(format!(
                 "{rel} is a submodule; a test bundle carries files only"
@@ -605,7 +605,7 @@ pub fn unpack(path: &Path, suite: &Suite, root: &Root) -> Result<()> {
             // a link to a file of the bundle becomes a copy; links are not made without privileges there
             let from = dst.parent().unwrap_or(root.dir()).join(&target);
             if from.is_file() {
-                std::fs::copy(&from, &dst)?;
+                crate::copy::file(&from, &dst)?;
             }
         }
     }
