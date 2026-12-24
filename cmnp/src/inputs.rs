@@ -812,6 +812,12 @@ const PLUMBING: &[&str] = &[
     // a location or a host spelling names a machine, not the check, so both are forwarded and never keyed.
     "CCID_FLEET_FILE",
     "CCID_FORGE_HOSTS",
+    // The retained store (`ccid retained`, exported by `ccid job-run`). The store is content-addressed and the digest a
+    // check asks for stands in its own script, so where the folder is changes no result: forwarded, never keyed.
+    "CI_RETAINED_ROOT",
+    // How long `wasm-bindgen-test-runner` gives a browser test program. A longer limit cannot change a passed result, it
+    // only turns a too-slow failure into a pass: forwarded, never keyed.
+    "WASM_BINDGEN_TEST_TIMEOUT",
     // Where a cached task finds the resolved locks its key names. The caller keys their digest (`CCID_GIT_RESOLUTION`,
     // declared environment of the check) and the task verifies the files against it, so the location is forwarded and
     // never keyed.
@@ -987,12 +993,26 @@ fn service_discovery(name: &str) -> bool {
 }
 
 pub fn ambient_names(check: &Check, env: &Environment) -> Vec<String> {
+    inherited_names(check, env, false)
+}
+
+/// The inherited variables a `commands` check would see but for their value: it points into a folder of this job. A
+/// cached check, and one that runs for lack of moon, does not get them unless `cache_env` names them.
+pub fn dropped_names(check: &Check, env: &Environment) -> Vec<String> {
+    let mut names = inherited_names(check, env, true);
+    names.retain(|name| !check.cache_env.contains(name));
+    names
+}
+
+fn inherited_names(check: &Check, env: &Environment, in_job_folder: bool) -> Vec<String> {
     if check.kind != "commands" {
         return vec![];
     }
     let locations = job_locations(env);
     env.iter()
-        .filter(|(_, value)| !names_job_location(value.to_str().unwrap_or(""), &locations))
+        .filter(|(_, value)| {
+            names_job_location(value.to_str().unwrap_or(""), &locations) == in_job_folder
+        })
         .map(|(key, _)| key)
         .filter_map(|key| key.to_str())
         .filter(|name| {
@@ -1993,5 +2013,55 @@ mod tests {
             other.insert("CCID_GIT_RESOLUTION".into(), "b".repeat(64).into());
             assert_ne!(semantic_environment(&check, &other), keyed, "{kind}");
         }
+    }
+
+    #[test]
+    fn the_retained_store_and_the_browser_test_limit_are_forwarded_and_never_keyed() {
+        for kind in ["cargo", "commands"] {
+            let check = Check {
+                kind: kind.into(),
+                ..Check::default()
+            };
+            let with = |value: Option<&str>| {
+                let mut env = Environment::new();
+                for name in ["CI_RETAINED_ROOT", "WASM_BINDGEN_TEST_TIMEOUT"] {
+                    if let Some(value) = value {
+                        env.insert(name.into(), value.into());
+                    }
+                }
+                env
+            };
+            for name in ["CI_RETAINED_ROOT", "WASM_BINDGEN_TEST_TIMEOUT"] {
+                assert_eq!(
+                    value(&execution_environment(&check, &with(Some("/a/b"))), name).as_deref(),
+                    Some("/a/b"),
+                    "{kind} {name}"
+                );
+            }
+            let unset = semantic_environment(&check, &with(None));
+            assert_eq!(semantic_environment(&check, &with(Some("/a/b"))), unset);
+            assert_eq!(semantic_environment(&check, &with(Some("300"))), unset);
+        }
+    }
+
+    /// A repository may still list the forwarded name in `cache_env`, as it had to before. That stays valid: the check
+    /// gets it once and, because the repository asked for it, the value is in the key as before.
+    #[test]
+    fn a_forwarded_name_that_cache_env_lists_too_is_keyed_as_asked() {
+        let check = Check {
+            kind: "commands".into(),
+            cache_env: vec!["CI_RETAINED_ROOT".into()],
+            ..Check::default()
+        };
+        let env = Environment::from([("CI_RETAINED_ROOT".into(), "/a/b".into())]);
+        assert_eq!(
+            value(&execution_environment(&check, &env), "CI_RETAINED_ROOT").as_deref(),
+            Some("/a/b")
+        );
+        assert_eq!(
+            semantic_environment(&check, &env)["CI_RETAINED_ROOT"].as_deref(),
+            Some("/a/b")
+        );
+        assert!(dropped_names(&check, &env).is_empty());
     }
 }

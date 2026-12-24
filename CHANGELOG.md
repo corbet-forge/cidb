@@ -1,5 +1,10 @@
 # ccmp 0.1.1
 
+- A cached check now sees `CI_RETAINED_ROOT` and `WASM_BINDGEN_TEST_TIMEOUT`; neither is part of a result key. A
+  `cache_env` line that only passes `CI_RETAINED_ROOT` on can go (kept, it still keys the value).
+- A `commands` check prints the names of the variables it does not get because their value points into the job's own
+  folder, and fails when its command, or a script it runs directly, names one. `cache_env` passes such a variable on
+  (and keys it).
 - From this release on, a ccmp release also carries the wild-cc link driver (`wild-cc-v<version>`) and its real-link test
   (`test-wild-cc-v<version>.sh`). A change of wild-cc is a ccmp release.
 - Copies that are written to later get blocks of their own (no shared blocks on a copy-on-write file system).

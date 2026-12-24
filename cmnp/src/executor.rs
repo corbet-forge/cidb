@@ -191,6 +191,10 @@ pub fn execute(request: &Request) -> Result<()> {
             remaining.as_secs().max(1).to_string().into(),
         );
         let mut reason = reason;
+        // Both routes that run with less than the job's environment.
+        if reason.is_none() || without_moon {
+            report_dropped(&one)?;
+        }
         if reason.is_none() {
             let preflight = prepared
                 .take()
@@ -327,6 +331,77 @@ pub fn execute(request: &Request) -> Result<()> {
     )?;
     event(summary);
     Ok(())
+}
+
+/// Names, never values, of what the check does not get. One that the check's own command, or a script it calls
+/// directly, names fails it: run without the variable it could pass without having done its work.
+fn report_dropped(request: &Request) -> Result<()> {
+    let name = &request.selected[0];
+    let check = &request.checks[name];
+    let dropped = crate::inputs::dropped_names(check, &request.environment);
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    println!(
+        "check {name} does not get {} (the value points into this job's own folder; cache_env passes it on)",
+        dropped.join(", ")
+    );
+    let texts = command_texts(&request.repo, check);
+    let used: Vec<&str> = dropped
+        .iter()
+        .map(String::as_str)
+        .filter(|variable| texts.iter().any(|text| names_word(text, variable)))
+        .collect();
+    if used.is_empty() {
+        return Ok(());
+    }
+    Err(failure(format!(
+        "check {name} names {}, which it would not get: the value points into this job's own folder. Add it to the check's cache_env",
+        used.join(", ")
+    )))
+}
+
+/// The check's arguments and the text of each repository file a command runs, directly or through a shell or an
+/// interpreter. What such a script calls in turn is not followed.
+fn command_texts(repo: &Path, check: &Check) -> Vec<String> {
+    const INTERPRETERS: [&str; 6] = ["sh", "bash", "zsh", "python", "python3", "node"];
+    let mut texts = Vec::new();
+    for command in &check.commands {
+        texts.extend(command.iter().cloned());
+        let Some(program) = command.first() else {
+            continue;
+        };
+        let interpreted = Path::new(program)
+            .file_name()
+            .and_then(|file| file.to_str())
+            .is_some_and(|file| INTERPRETERS.contains(&file));
+        let script = if interpreted {
+            command
+                .iter()
+                .skip(1)
+                .find(|argument| !argument.starts_with('-'))
+        } else {
+            Some(program)
+        };
+        // A program found on PATH is no file of the repository.
+        let Some(script) = script.filter(|script| interpreted || script.contains('/')) else {
+            continue;
+        };
+        if Path::new(script).is_relative() {
+            if let Ok(bytes) = fs::read(repo.join(script)) {
+                texts.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    texts
+}
+
+fn names_word(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + word.len()..].chars().next().is_some_and(part)
+    })
 }
 
 /// Nothing reused is expensive and easy to miss: a CI job says once, as an annotation, why a check that may be
@@ -1043,6 +1118,106 @@ mod tests {
             metrics.contains("\"declared_environment\": true"),
             "{metrics}"
         );
+    }
+
+    /// The runtime names the retained store in `CI_RETAINED_ROOT` and the check has no `cache_env` line: what it runs
+    /// still finds the recording there.
+    #[test]
+    fn a_fixture_finds_its_recording_without_a_cache_env_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo();
+        let store = tempfile::tempdir().unwrap();
+        let retained = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        fs::write(retained.path().join("recording"), "recorded").unwrap();
+        let script = |name: &str, body: &str| {
+            let path = tools.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        script(
+            "moon",
+            "[ \"$1\" = --version ] && echo 'moon 99.0.0' && exit 0; exit 1",
+        );
+        let tool = script("tool", "cat \"$CI_RETAINED_ROOT/recording\" > seen");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(tools.path().to_path_buf()).chain(std::env::split_paths(&path));
+        let request = Request {
+            repo: dir.path().into(),
+            project: "p".into(),
+            manifest_arg: "manifest".into(),
+            checks: BTreeMap::from([(
+                "t".into(),
+                Check {
+                    kind: "commands".into(),
+                    cache_tools: vec![vec!["moon".into(), "--version".into()]],
+                    ..Check::default()
+                },
+            )]),
+            selected: vec!["t".into()],
+            plan: false,
+            force: false,
+            tool,
+            tool_revision: "r".into(),
+            environment: Environment::from([
+                ("PATH".into(), std::env::join_paths(paths).unwrap()),
+                ("HOME".into(), tools.path().into()),
+                ("CCID_RESULT_CACHE".into(), store.path().into()),
+                ("CI_RETAINED_ROOT".into(), retained.path().into()),
+            ]),
+        };
+        execute(&request).unwrap();
+        let seen = fs::read_to_string(dir.path().join("seen")).unwrap();
+        assert_eq!(seen, "recorded");
+    }
+
+    #[test]
+    fn a_dropped_variable_that_the_check_names_fails_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let job = tempfile::tempdir().unwrap();
+        fs::write(
+            repo.path().join("guard.sh"),
+            "if [ -n \"${IN_SCRIPT:-}\" ]; then :; fi\n",
+        )
+        .unwrap();
+        let folder = job.path().join("own");
+        let run = |commands: Vec<&str>, cache_env: Vec<String>| {
+            report_dropped(&Request {
+                repo: repo.path().into(),
+                project: "p".into(),
+                manifest_arg: "manifest".into(),
+                checks: BTreeMap::from([(
+                    "t".into(),
+                    Check {
+                        kind: "commands".into(),
+                        commands: vec![argv(&commands)],
+                        cache_env,
+                        ..Check::default()
+                    },
+                )]),
+                selected: vec!["t".into()],
+                plan: false,
+                force: false,
+                tool: "tool".into(),
+                tool_revision: "r".into(),
+                environment: Environment::from([
+                    ("RUNNER_TEMP".into(), job.path().into()),
+                    ("IN_SCRIPT".into(), folder.clone().into()),
+                    ("IN_COMMAND".into(), folder.clone().into()),
+                    ("UNNAMED".into(), folder.clone().into()),
+                ]),
+            })
+        };
+        let script = run(vec!["bash", "-e", "guard.sh"], vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(script.contains("names IN_SCRIPT,"), "{script}");
+        assert!(!script.contains(&*folder.to_string_lossy()), "{script}");
+        assert!(run(vec!["./guard.sh"], vec![]).is_err());
+        assert!(run(vec!["bash", "-c", "test -n \"$IN_COMMAND\""], vec![]).is_err());
+        run(vec!["bash", "guard.sh"], vec!["IN_SCRIPT".into()]).unwrap();
+        run(vec!["true", "IN_COMMAND_TOO", "XIN_COMMAND"], vec![]).unwrap();
     }
 
     #[test]
