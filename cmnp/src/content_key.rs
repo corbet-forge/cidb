@@ -28,13 +28,13 @@
 //! drop the guard without publishing so the Running record refuses the next
 //! start until reconciliation.
 
-use crate::{failure, Result, INTERRUPTED};
+use crate::{failure, key_lock::KeyLock, Result, INTERRUPTED};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions, TryLockError},
+    fs::File,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::Ordering,
@@ -319,8 +319,7 @@ fn read_state(path: &Path, key: &str) -> Result<Option<AttemptState>> {
 
 /// Durably publish state: private temp file in the same directory, synced to
 /// storage, atomically renamed, then the parent directory synced so the rename
-/// itself is durable. Rename alone is not durability. The lock inode itself is
-/// never unlinked. Errors propagate: no compute may start and no success may be
+/// itself is durable. Rename alone is not durability. Errors propagate: no compute may start and no success may be
 /// claimed on an unpublished record.
 fn write_state(state_path: &Path, state: &AttemptState) -> Result<()> {
     let parent = state_path
@@ -362,7 +361,7 @@ fn sync_parent(_parent: &Path) -> Result<()> {
 }
 
 /// Exclusive guard over one result key. Holding the guard means holding the
-/// shared lock inode. `acquire` writes nothing: a pure lookup that finds a hit
+/// key's lock ([`KeyLock`]: its file is gone once nobody holds it). `acquire` writes nothing: a pure lookup that finds a hit
 /// (or finds nothing and goes elsewhere, e.g. a remote hit with no local
 /// record) leaves no tombstone. Dropping the guard releases the lock and
 /// publishes nothing; outcomes are recorded only through the consuming
@@ -370,7 +369,7 @@ fn sync_parent(_parent: &Path) -> Result<()> {
 /// compile-time error.
 pub struct Guard {
     key: String,
-    _lock: File,
+    _lock: KeyLock,
     state_path: PathBuf,
     observed: Option<AttemptState>,
     started: bool,
@@ -540,25 +539,15 @@ pub fn acquire(root: &Path, key: &str, timeout: Duration) -> Result<Guard> {
     let root = validate_root(root)?;
     let (lock_path, state_path) = key_paths(&root, key)?;
     reject_untrusted_file(&lock_path, "Result lock").map_err(refusal)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(refusal)?;
-    if !lock.metadata().map_err(refusal)?.is_file() {
-        return Err(refusal("Result lock must be a regular file"));
-    }
-    loop {
+    let lock = loop {
         if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= deadline {
             return Err(failure(
                 "Single-flight acquisition interrupted or deadline exceeded",
             ));
         }
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) => {
+        match KeyLock::try_acquire(&lock_path).map_err(refusal)? {
+            Some(lock) => break lock,
+            None => {
                 if INTERRUPTED.load(Ordering::SeqCst) {
                     return Err(failure("Single-flight wait interrupted"));
                 }
@@ -569,9 +558,8 @@ pub fn acquire(root: &Path, key: &str, timeout: Duration) -> Result<Guard> {
                 }
                 thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
             }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-    }
+    };
     let observed = read_state(&state_path, key).map_err(refusal)?;
     if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= deadline {
         return Err(failure(
@@ -1049,8 +1037,8 @@ mod tests {
             // waiter below can now proceed.
             assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
         });
-        // Lock inode is never unlinked by waiting.
-        assert!(dir.path().join(format!("{key}.lock")).exists());
+        // Nobody holds or waits for the key any more: its lock file is gone.
+        assert!(!dir.path().join(format!("{key}.lock")).exists());
     }
 
     #[test]

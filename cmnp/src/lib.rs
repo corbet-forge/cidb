@@ -17,6 +17,7 @@ pub type Environment = BTreeMap<OsString, OsString>;
 pub mod content_key;
 pub mod executor;
 pub mod inputs;
+pub mod key_lock;
 mod process;
 mod purity;
 
