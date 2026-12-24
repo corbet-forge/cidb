@@ -99,9 +99,10 @@ fn open(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Whether the name still points to the open file.
+/// Whether the name still points to the open file. A lock on a file whose name has gone or moved on holds
+/// nothing that a later caller would meet.
 #[cfg(unix)]
-fn still_named(file: &File, path: &Path) -> io::Result<bool> {
+pub fn still_named(file: &File, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let named = match fs::symlink_metadata(path) {
         Ok(named) => named,
@@ -117,7 +118,7 @@ fn still_named(file: &File, path: &Path) -> io::Result<bool> {
 
 /// Without delete sharing the name cannot have gone while the file is open.
 #[cfg(not(unix))]
-fn still_named(_file: &File, _path: &Path) -> io::Result<bool> {
+pub fn still_named(_file: &File, _path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
