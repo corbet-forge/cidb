@@ -74,12 +74,13 @@ if [ -z "${WILD_CC:-}" ]; then
   [ "$(linker_of "$T/d")" = LLD ] || fail "5: without wild/mold linked by $(linker_of "$T/d"), not rust-lld"
 fi
 # 6 a response file: rustc >= 1.99 passes one to the compiler; nixpkgs rustc 1.98 does not, so feed the driver a
-# real link's argument vector as an @file (plus a long tail) and check that it keeps the response-file path.
+# real link's argument vector as an @file (plus a long tail) and check that it keeps the response-file path. The tail stays short enough to be one argument
+# list: a compiler wrapper may expand the @file again before it runs the compiler, and the kernel allows a quarter of the stack limit (2 MiB by default).
 printf 'int main(void){return 0;}\n' > "$T/h.c"
 cc -c -o "$T/h.o" "$T/h.c"
 {
   printf '%s\n' -m64 "$T/h.o" -o "$T/e" -nodefaultlibs -lc -lgcc_s
-  for i in $(seq 1 60000); do printf -- '-Wl,--defsym=wildcc_pad_%s=0\n' "$i"; done
+  for i in $(seq 1 30000); do printf -- '-Wl,--defsym=wildcc_pad_%s=0\n' "$i"; done
 } > "$T/long.args"
 if ! "$W" "@$T/long.args" 2> "$T/e.err"; then cat "$T/e.err" >&2; fail "6: response-file link failed"; fi
 "$T/e" || fail "6: response-file binary does not run"
