@@ -84,10 +84,7 @@ pub(super) fn output_digest(root: &Path, names: &[String]) -> Result<String> {
     for name in names {
         visit(root, &root.join(name), &mut entries)?;
     }
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&entries)?)
-    ))
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&entries)?)))
 }
 
 pub(super) fn report(root: &Path, target: &str) -> Result<(String, String)> {
@@ -167,7 +164,7 @@ pub(super) fn key_inputs(
 /// per environment variable (never a value). Comparing two runs' receipts shows
 /// which input moved when an unchanged check misses.
 fn key_parts(name: &str, key: &str, inputs: &content_key::ContentKeyInputs) -> serde_json::Value {
-    let short = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()))[..12].to_owned();
+    let short = |text: &str| hex::encode(Sha256::digest(text.as_bytes()))[..12].to_owned();
     let env: BTreeMap<&String, Option<String>> = inputs
         .env
         .iter()

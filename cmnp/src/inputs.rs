@@ -21,7 +21,7 @@ pub fn file_digest(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }
 
 pub fn executable(name: &str, env: &Environment) -> Result<PathBuf> {
@@ -104,7 +104,7 @@ pub fn tool_set_digest(names: &BTreeMap<String, String>, runner: &Runner) -> Res
         values.sort();
         parts.extend(values);
     }
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&parts)?)))
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&parts)?)))
 }
 
 #[derive(Serialize)]
@@ -357,10 +357,9 @@ pub fn source_digest(root: &Path, check: &Check, env: &Environment) -> Result<St
     if snapshot.is_empty() {
         return Err(failure("Empty input closure is not cacheable"));
     }
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&snapshot.values().collect::<Vec<_>>())?)
-    ))
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(
+        &snapshot.values().collect::<Vec<_>>(),
+    )?)))
 }
 
 pub fn lock_digest(root: &Path, check: &Check) -> Result<String> {
@@ -374,7 +373,7 @@ pub fn lock_digest(root: &Path, check: &Check) -> Result<String> {
             "deno" => &["deno.lock"],
             _ => return Err(failure("Unsupported package manager")),
         },
-        _ => return Ok(format!("{:x}", Sha256::digest(b"no-dependency-lock"))),
+        _ => return Ok(hex::encode(Sha256::digest(b"no-dependency-lock"))),
     };
     for candidate in candidates {
         if root.join(candidate).is_file() {
@@ -413,7 +412,7 @@ pub fn path_identity(root: &Path, env: &Environment) -> Result<String> {
         }
         parts.push(format!("listing:{}", directory_listing_digest(&resolved)?));
     }
-    Ok(format!("{:x}", Sha256::digest(parts.join("\n").as_bytes())))
+    Ok(hex::encode(Sha256::digest(parts.join("\n").as_bytes())))
 }
 
 fn directory_listing_digest(directory: &Path) -> Result<String> {
@@ -429,10 +428,7 @@ fn directory_listing_digest(directory: &Path) -> Result<String> {
         entries.push(format!("{} {detail}", entry.file_name().to_string_lossy()));
     }
     entries.sort();
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(entries.join("\n").as_bytes())
-    ))
+    Ok(hex::encode(Sha256::digest(entries.join("\n").as_bytes())))
 }
 
 /// Identity of a Rust toolchain whose sysroot is NOT an immutable store path (a rustup or system
@@ -510,13 +506,13 @@ pub fn measure_sysroot(sysroot: &Path) -> Result<String> {
         format!("components {components}"),
         format!("targets {}", targets.join(" ")),
         format!(
-            "listing {:x}",
-            Sha256::digest(listing.join("\n").as_bytes())
+            "listing {}",
+            hex::encode(Sha256::digest(listing.join("\n").as_bytes()))
         ),
         format!("drivers {}", drivers.join(" ")),
         format!("rustc {}", file_digest(&rustc)?),
     ];
-    Ok(format!("{:x}", Sha256::digest(parts.join("\n").as_bytes())))
+    Ok(hex::encode(Sha256::digest(parts.join("\n").as_bytes())))
 }
 
 /// The toolchain's own files, never the rest of a shared prefix: a distribution's toolchain has the

@@ -807,7 +807,7 @@ fn tool_identity(
         }
     }
     parts.push(crate::inputs::tool_set_digest(&tools, runner)?);
-    Ok(format!("{:x}", Sha256::digest(parts.join("\n").as_bytes())))
+    Ok(hex::encode(Sha256::digest(parts.join("\n").as_bytes())))
 }
 
 /// The base ref moon diffs against: derived from the repository, never a constant. moon's own default is `master`, which a repository whose branch is `main`

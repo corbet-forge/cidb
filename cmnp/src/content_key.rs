@@ -186,7 +186,7 @@ impl ContentKeyInputs {
 
     /// Hex content key: SHA-256 over the canonical encoding.
     pub fn key_hex(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(self.canonical_bytes()?)))
+        Ok(hex::encode(Sha256::digest(self.canonical_bytes()?)))
     }
 }
 
@@ -804,7 +804,7 @@ mod tests {
     }
 
     fn digest(byte: u8) -> String {
-        format!("{:x}", Sha256::digest([byte; 8]))
+        hex::encode(Sha256::digest([byte; 8]))
     }
 
     fn tools(pair: [(&str, u8); 2]) -> BTreeMap<String, String> {

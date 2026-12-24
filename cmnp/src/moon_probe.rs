@@ -19,9 +19,10 @@ pub(super) fn usable(
     digest: &str,
     version: &str,
 ) -> std::result::Result<(), String> {
-    let marker = store
-        .join(PASSED)
-        .join(format!("{digest}-{:x}", Sha256::digest(version.as_bytes())));
+    let marker = store.join(PASSED).join(format!(
+        "{digest}-{}",
+        hex::encode(Sha256::digest(version.as_bytes()))
+    ));
     if marker.is_file() {
         return Ok(());
     }
