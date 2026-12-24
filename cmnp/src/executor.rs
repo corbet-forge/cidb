@@ -375,16 +375,17 @@ fn command_texts(repo: &Path, check: &Check) -> Vec<String> {
             .file_name()
             .and_then(|file| file.to_str())
             .is_some_and(|file| INTERPRETERS.contains(&file));
+        // The script of an interpreter is its first argument that is a file of the repository: an option before it can
+        // take a value of its own (`bash -euo pipefail x.sh`). A program found on PATH is no file of the repository.
         let script = if interpreted {
             command
                 .iter()
                 .skip(1)
-                .find(|argument| !argument.starts_with('-'))
+                .find(|argument| !argument.starts_with('-') && repo.join(argument).is_file())
         } else {
-            Some(program)
+            Some(program).filter(|program| program.contains('/'))
         };
-        // A program found on PATH is no file of the repository.
-        let Some(script) = script.filter(|script| interpreted || script.contains('/')) else {
+        let Some(script) = script else {
             continue;
         };
         if Path::new(script).is_relative() {
@@ -1215,6 +1216,7 @@ mod tests {
         assert!(script.contains("names IN_SCRIPT,"), "{script}");
         assert!(!script.contains(&*folder.to_string_lossy()), "{script}");
         assert!(run(vec!["./guard.sh"], vec![]).is_err());
+        assert!(run(vec!["bash", "-euo", "pipefail", "guard.sh"], vec![]).is_err());
         assert!(run(vec!["bash", "-c", "test -n \"$IN_COMMAND\""], vec![]).is_err());
         run(vec!["bash", "guard.sh"], vec!["IN_SCRIPT".into()]).unwrap();
         run(vec!["true", "IN_COMMAND_TOO", "XIN_COMMAND"], vec![]).unwrap();
