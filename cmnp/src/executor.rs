@@ -172,7 +172,10 @@ pub fn execute(request: &Request) -> Result<()> {
             remaining.as_secs().max(1).to_string().into(),
         );
         let mut prepared = None;
-        let reason = cache_bypass_reason(&one, &mut prepared, &mut probe_results);
+        // True when the check could be cached and only moon stands in the way.
+        let mut without_moon = false;
+        let reason =
+            cache_bypass_reason(&one, &mut prepared, &mut without_moon, &mut probe_results);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(failure("Check deadline exceeded"));
@@ -222,9 +225,14 @@ pub fn execute(request: &Request) -> Result<()> {
             event(
                 json!({"event":"cache-bypass","check":name,"reason":reason,"execution":"uncached"}),
             );
-            // Preserve the ordinary check environment and product exit status.
+            // A check that opted out or cannot be keyed keeps the ordinary environment. One that only lacks moon
+            // gets the environment its moon task would have had, so that its pass says the same.
             // Never retry here after a cache transaction has begun executing.
-            let mut env = one.environment.clone();
+            let mut env = if without_moon {
+                crate::inputs::execution_environment(&one.checks[name], &one.environment)
+            } else {
+                one.environment.clone()
+            };
             for key in [
                 "CCID_RESULT_CACHE",
                 "CCID_CACHE_CHILD",
@@ -232,6 +240,9 @@ pub fn execute(request: &Request) -> Result<()> {
                 "CCID_TOOL_IDENTITY",
             ] {
                 env.remove(std::ffi::OsStr::new(key));
+            }
+            if without_moon {
+                env.insert("CCID_CACHE_CHILD".into(), "1".into());
             }
             let receipt_relative = format!("{RESULTS}/{name}.jsonl");
             safe_relative(Path::new(&receipt_relative))?;
@@ -286,9 +297,13 @@ pub fn execute(request: &Request) -> Result<()> {
                     .ok()
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             });
-            let measurement = json!({"event":"cache-bypass-complete","check":name,"reason":reason,"cpu_seconds":cpu,"success":outcome.is_ok()});
+            // `declared_environment`: the check ran plain, in the environment of a cached run.
+            let measurement = json!({"event":"cache-bypass-complete","check":name,"reason":reason,"cpu_seconds":cpu,"success":outcome.is_ok(),"declared_environment":without_moon});
             event(measurement.clone());
             bypassed.push(measurement);
+            if outcome.is_err() && without_moon && one.checks[name].cache_pure.is_none() {
+                event(json!({"event":"cache-hint","check":name,"hint":UNDECLARED_HINT}));
+            }
             outcome?;
         }
     }
@@ -314,6 +329,7 @@ pub fn execute(request: &Request) -> Result<()> {
 fn cache_bypass_reason(
     request: &Request,
     prepared: &mut Option<CachePreflight>,
+    without_moon: &mut bool,
     probe_results: &mut BTreeMap<Vec<String>, String>,
 ) -> Option<String> {
     if request.force {
@@ -373,10 +389,12 @@ fn cache_bypass_reason(
         Err(error) => return Some(format!("tool identity is not cacheable: {error}")),
     };
     let Ok(version) = runner.run(&argv(&["moon", "--version"]), true) else {
+        *without_moon = true;
         return Some("moon is unavailable; running ordinary checks".into());
     };
     let store = Path::new(&root);
     if let Err(error) = moon_usable(&runner, store, &request.environment, probe_results) {
+        *without_moon = true;
         return Some(format!("moon probe failed for {version}: {error}"));
     }
     *prepared = Some(CachePreflight { identity });
@@ -916,6 +934,64 @@ mod tests {
         assert_eq!(rendered["vcs"]["defaultBranch"], "origin/main");
     }
 
+    /// Without a usable moon the check runs in the environment of its moon task, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn without_moon_a_cacheable_check_sees_only_the_declared_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo();
+        let store = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = tools.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        script(
+            "moon",
+            "[ \"$1\" = --version ] && echo 'moon 99.0.0' && exit 0; exit 1",
+        );
+        let tool = script(
+            "tool",
+            "echo \"${AMBIENT_TOKEN-none} ${CCID_CACHE_CHILD-none} ${CCID_RESULT_CACHE-none}\" > seen",
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(tools.path().to_path_buf()).chain(std::env::split_paths(&path));
+        let request = Request {
+            repo: dir.path().into(),
+            project: "p".into(),
+            manifest_arg: "manifest".into(),
+            checks: BTreeMap::from([(
+                "t".into(),
+                Check {
+                    kind: "commands".into(),
+                    cache_tools: vec![vec!["moon".into(), "--version".into()]],
+                    ..Check::default()
+                },
+            )]),
+            selected: vec!["t".into()],
+            plan: false,
+            force: false,
+            tool,
+            tool_revision: "r".into(),
+            environment: Environment::from([
+                ("PATH".into(), std::env::join_paths(paths).unwrap()),
+                ("HOME".into(), tools.path().into()),
+                ("AMBIENT_TOKEN".into(), "seen".into()),
+                ("CCID_RESULT_CACHE".into(), store.path().into()),
+            ]),
+        };
+        execute(&request).unwrap();
+        let seen = fs::read_to_string(dir.path().join("seen")).unwrap();
+        assert_eq!(seen.trim(), "none 1 none");
+        let metrics = fs::read_to_string(dir.path().join(".ccid/cache-metrics.json")).unwrap();
+        assert!(
+            metrics.contains("\"declared_environment\": true"),
+            "{metrics}"
+        );
+    }
+
     #[test]
     fn task_ids_follow_moon_rules() {
         assert!(task_id("test").is_ok());
@@ -1240,6 +1316,7 @@ mod tests {
             let reason = cache_bypass_reason(
                 &request(check, Environment::new(), repo.path()),
                 &mut None,
+                &mut false,
                 &mut BTreeMap::new(),
             );
             assert_eq!(
@@ -1252,6 +1329,7 @@ mod tests {
         let reason = cache_bypass_reason(
             &request(volatile, Environment::new(), repo.path()),
             &mut None,
+            &mut false,
             &mut BTreeMap::new(),
         );
         assert!(reason.unwrap().contains("cache_pure = false"));
@@ -1259,6 +1337,7 @@ mod tests {
         let reason = cache_bypass_reason(
             &request(off, Environment::new(), repo.path()),
             &mut None,
+            &mut false,
             &mut BTreeMap::new(),
         );
         assert_eq!(
@@ -1283,6 +1362,7 @@ mod tests {
         let reason = cache_bypass_reason(
             &request(check, environment, repo.path()),
             &mut None,
+            &mut false,
             &mut BTreeMap::new(),
         )
         .unwrap();
