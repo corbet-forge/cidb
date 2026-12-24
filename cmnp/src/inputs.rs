@@ -824,6 +824,9 @@ const PLUMBING: &[&str] = &[
     // caller would, so the name is forwarded; it names a machine and a slot, not the check, so it is never keyed (a per-slot value would otherwise give every slot its own cache key).
     "CCID_HEAVY_LOCK",
     "HEAVY_LOCK",
+    // The seat of the admitted run a caller is inside of (`cida admit`). The task's ccid then does not wait for the
+    // heavy-eval lock, whose holder may wait for what that seat holds. It names a run, not the check: never keyed.
+    "CIDA_ADMIT_HELD",
     // The runner host's jobserver FIFO (ccid `CCID_JOBSERVER`): the task's ccid points its compilers at the host's one token
     // pool. It names a machine, not the check, so it is forwarded and never keyed.
     "CCID_JOBSERVER",
@@ -1779,6 +1782,7 @@ mod tests {
                 Environment::from([
                     ("CCID_HEAVY_LOCK".into(), pool.into()),
                     ("HEAVY_LOCK".into(), pool.into()),
+                    ("CIDA_ADMIT_HELD".into(), pool.into()),
                 ])
             };
             let (a, b) = (
@@ -1786,7 +1790,7 @@ mod tests {
                 env_for("/caches/locks/ci-1.lock"),
             );
             let forwarded = execution_environment(&check, &a);
-            for name in ["CCID_HEAVY_LOCK", "HEAVY_LOCK"] {
+            for name in ["CCID_HEAVY_LOCK", "HEAVY_LOCK", "CIDA_ADMIT_HELD"] {
                 assert_eq!(
                     value(&forwarded, name).as_deref(),
                     Some("/caches/locks/ci-0.lock"),
