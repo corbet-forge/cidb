@@ -27,7 +27,7 @@ fn workspace_lock(root: &Path, deadline: Instant) -> Result<File> {
     }
 }
 
-fn share_artifacts(root: &Path, shared: &Path) -> Result<()> {
+pub(super) fn share_artifacts(root: &Path, shared: &Path) -> Result<()> {
     fs::create_dir_all(root.join(".moon/cache"))?;
     for name in ["hashes", "outputs"] {
         let source = shared.join("moon").join(name);
@@ -50,7 +50,7 @@ fn share_artifacts(root: &Path, shared: &Path) -> Result<()> {
     Ok(())
 }
 
-fn output_digest(root: &Path, names: &[String]) -> Result<String> {
+pub(super) fn output_digest(root: &Path, names: &[String]) -> Result<String> {
     fn visit(root: &Path, path: &Path, entries: &mut BTreeMap<String, String>) -> Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if meta.is_symlink() {
@@ -90,7 +90,7 @@ fn output_digest(root: &Path, names: &[String]) -> Result<String> {
     ))
 }
 
-fn report(root: &Path, target: &str) -> Result<(String, String)> {
+pub(super) fn report(root: &Path, target: &str) -> Result<(String, String)> {
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join(".moon/cache/runReport.json"))?)?;
     parse_report(&report, target)
@@ -202,9 +202,6 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
         request.environment.clone(),
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    if !supported_moon(&prepared.moon_version) {
-        return Err(failure("Shared cache layout requires moon 2.4.6 or 2.5.x"));
-    }
     share_artifacts(&root, &shared)?;
     let mut probes = BTreeMap::new();
     let mut measurements = Vec::new();

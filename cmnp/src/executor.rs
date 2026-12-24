@@ -23,12 +23,13 @@ const RESULTS: &str = ".ccid/results";
 /// Every tool check locks the repository's target cache, so tasks run one at a time.
 const MUTEX: &str = "ccid-target";
 
+#[path = "moon_probe.rs"]
+mod moon_probe;
 #[path = "shared_cache.rs"]
 mod shared_cache;
 
 struct CachePreflight {
     identity: String,
-    moon_version: String,
 }
 
 /// Check declaration as owned by the caller's manifest. Field-for-field
@@ -305,10 +306,6 @@ pub fn execute(request: &Request) -> Result<()> {
     Ok(())
 }
 
-fn supported_moon(version: &str) -> bool {
-    version.trim() == "moon 2.4.6" || version.starts_with("moon 2.5.")
-}
-
 /// Cache availability is a preflight decision, never a reason to skip product
 /// checks or to replay an already-started computation after an error.
 /// `probe_results` holds the toolchain version reports already read in this run: every check of
@@ -375,16 +372,36 @@ fn cache_bypass_reason(
         Ok(identity) => identity,
         Err(error) => return Some(format!("tool identity is not cacheable: {error}")),
     };
-    match runner.run(&argv(&["moon", "--version"]), true) {
-        Ok(version) if supported_moon(&version) => {
-            *prepared = Some(CachePreflight {
-                identity,
-                moon_version: version,
-            });
-            None
-        }
-        Ok(version) => Some(format!("unsupported result-cache runtime: {version}")),
-        Err(_) => Some("moon is unavailable; running ordinary checks".into()),
+    let Ok(version) = runner.run(&argv(&["moon", "--version"]), true) else {
+        return Some("moon is unavailable; running ordinary checks".into());
+    };
+    let store = Path::new(&root);
+    if let Err(error) = moon_usable(&runner, store, &request.environment, probe_results) {
+        return Some(format!("moon probe failed for {version}: {error}"));
+    }
+    *prepared = Some(CachePreflight { identity });
+    None
+}
+
+/// The probe of [`moon_probe`], once per run for the moon on `PATH`, failed or passed.
+fn moon_usable(
+    runner: &Runner,
+    store: &Path,
+    environment: &Environment,
+    probe_results: &mut BTreeMap<Vec<String>, String>,
+) -> std::result::Result<(), String> {
+    let digest = crate::inputs::tool_digest("moon", runner, probe_results)
+        .map_err(|error| error.to_string())?;
+    let asked = vec!["moon-probe".to_owned(), digest.clone()];
+    let failed = probe_results.entry(asked).or_insert_with(|| {
+        moon_probe::usable(store, environment, &digest)
+            .err()
+            .unwrap_or_default()
+    });
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.clone())
     }
 }
 
@@ -897,14 +914,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered["vcs"]["defaultBranch"], "origin/main");
-    }
-
-    #[test]
-    fn current_and_legacy_moon_versions_are_supported() {
-        assert!(supported_moon("moon 2.4.6"));
-        assert!(supported_moon("moon 2.5.4"));
-        assert!(!supported_moon("moon 2.4.5"));
-        assert!(!supported_moon("moon 3.0.0"));
     }
 
     #[test]
