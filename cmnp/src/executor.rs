@@ -225,6 +225,7 @@ pub fn execute(request: &Request) -> Result<()> {
             event(
                 json!({"event":"cache-bypass","check":name,"reason":reason,"execution":"uncached"}),
             );
+            warn_uncached(&one, &reason);
             // A check that opted out or cannot be keyed keeps the ordinary environment. One that only lacks moon
             // gets the environment its moon task would have had, so that its pass says the same.
             // Never retry here after a cache transaction has begun executing.
@@ -319,6 +320,44 @@ pub fn execute(request: &Request) -> Result<()> {
     )?;
     event(summary);
     Ok(())
+}
+
+/// Nothing reused is expensive and easy to miss: a CI job says once, as an annotation, why a check that may be
+/// cached runs without the store. A marker in the job's temporary directory covers the job's other processes.
+fn warn_uncached(request: &Request, reason: &str) {
+    let check = &request.checks[&request.selected[0]];
+    let asked_for = request.force
+        || check.cache == Some(false)
+        || check.cache_commit
+        || check.uncached_reason(&request.repo).is_some();
+    if asked_for || value(&request.environment, "CI").is_none() {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if let Some(line) = warning_line(&request.environment, reason) {
+            println!("{line}");
+        }
+    });
+}
+
+/// The annotation, or none when another process of this job has said it.
+fn warning_line(environment: &Environment, reason: &str) -> Option<String> {
+    let marker = value(environment, "RUNNER_TEMP")
+        .map(|directory| Path::new(&directory).join("cmnp-uncached-warned"));
+    if let Some(marker) = marker {
+        let created = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker);
+        if created.is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) {
+            return None;
+        }
+    }
+    let reason = reason.replace(['\r', '\n'], " ");
+    Some(format!(
+        "::warning::results are not reused, checks run uncached: {reason}"
+    ))
 }
 
 /// Cache availability is a preflight decision, never a reason to skip product
@@ -990,6 +1029,17 @@ mod tests {
             metrics.contains("\"declared_environment\": true"),
             "{metrics}"
         );
+    }
+
+    #[test]
+    fn a_job_says_once_and_on_one_line_why_nothing_is_reused() {
+        let job = tempfile::tempdir().unwrap();
+        let env = Environment::from([("RUNNER_TEMP".into(), job.path().into())]);
+        assert_eq!(
+            warning_line(&env, "moon probe failed:\nwhy").unwrap(),
+            "::warning::results are not reused, checks run uncached: moon probe failed: why"
+        );
+        assert_eq!(warning_line(&env, "another reason"), None);
     }
 
     #[test]
