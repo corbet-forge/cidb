@@ -23,6 +23,9 @@ const RESULTS: &str = ".ccid/results";
 /// Every tool check locks the repository's target cache, so tasks run one at a time.
 const MUTEX: &str = "ccid-target";
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "fixed_keys.rs"]
+mod fixed_keys;
 #[path = "moon_probe.rs"]
 mod moon_probe;
 #[path = "shared_cache.rs"]
