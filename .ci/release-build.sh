@@ -2,6 +2,8 @@
 # The files of a ccmp release, made by the release run (`cidr release build`; the tests ran on the commit):
 #   ccmp   one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
 #          ccmp-v<version>-x86_64-unknown-linux-musl.
+#   wild-cc  the link driver as it stands in wild-cc/, its two placeholders unfilled (wild-cc-v<version>), and the real-link test a
+#          packager runs on the installed driver (test-wild-cc-v<version>.sh). Nothing is compiled.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
@@ -47,3 +49,7 @@ if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is
 env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
 # And it answers with the released version, as the release record names it.
 [ "$(env -i "$out" --version)" = "ccmp $CIDR_RELEASE_VERSION" ] || { echo "$out --version does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
+# The two wild-cc files, from the same tree of the commit.
+for pair in "wild-cc:wild-cc-v$CIDR_RELEASE_VERSION" "test-wild-cc.sh:test-wild-cc-v$CIDR_RELEASE_VERSION.sh"; do
+  install -m 0755 "$work/wild-cc/${pair%%:*}" "$CIDR_RELEASE_DIR/${pair#*:}"
+done

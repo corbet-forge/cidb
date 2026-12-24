@@ -45,6 +45,10 @@ Each Rust link appends one tab-separated line to `$WILD_CC_LOG`:
 - `mode`: `rsp` when invoked with an `@response-file`, otherwise `args`
 - `output`: target path from `-o` (or `?`)
 
+## Release
+
+`wild-cc` is released with `ccmp`: a `ccmp` release (tag `v<version>`) holds, beside the binary, the driver with its placeholders unfilled (`wild-cc-v<version>`) and the real-link test (`test-wild-cc-v<version>.sh`). A change of `wild-cc` is a `ccmp` release. Nothing of it is compiled: a package fetches the two files by version and sha256, fills the placeholders and runs the test against its own linkers.
+
 ## Running tests
 
 Offline stub suite (no `wild`, `mold`, or `rustc` required):
