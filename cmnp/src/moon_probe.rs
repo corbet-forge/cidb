@@ -1,21 +1,27 @@
 //! Whether this moon can be used, asked of moon itself and not of its version number: a throwaway workspace with a
-//! trivial task is run twice, built from the same pieces as a real run (the rendered workspace and task, the shared
-//! artifact directories, the report reader). The second run is made in another checkout, as another job would, and
-//! must reuse the first one's result and restore its outputs.
+//! trivial task is run three times, built from the same pieces as a real run (the rendered workspace and task, the
+//! shared artifact directories, the report reader), each time in another checkout, as another job would. The second
+//! run must reuse the first one's result and restore its outputs. The third has another identity, the one input that
+//! tells result keys apart, and must compute: a moon that ignores it would answer a new tree with old outputs.
 use super::shared_cache::{output_digest, report, share_artifacts};
 use super::*;
 
-/// Where passed probes are remembered beside the store, one file per moon binary. A changed contract needs a new name.
+/// Where passed probes are remembered beside the store, one file per moon binary and version report (behind a shim the
+/// binary on `PATH` stays the same while moon changes). A changed contract needs a new name.
 const PASSED: &str = "moon-probe-v1";
 const OUTPUT: &str = "probe.out";
 
-/// `digest` identifies the moon binary; `environment` is the one moon is run with. The error says what was different.
+/// `digest` identifies the moon binary on `PATH`, `version` is its report; `environment` is the one moon is run with.
+/// The error says what was different.
 pub(super) fn usable(
     store: &Path,
     environment: &Environment,
     digest: &str,
+    version: &str,
 ) -> std::result::Result<(), String> {
-    let marker = store.join(PASSED).join(digest);
+    let marker = store
+        .join(PASSED)
+        .join(format!("{digest}-{:x}", Sha256::digest(version.as_bytes())));
     if marker.is_file() {
         return Ok(());
     }
@@ -38,7 +44,7 @@ fn contract(environment: &Environment) -> Result<()> {
         ..Check::default()
     };
     let outputs = [OUTPUT.to_owned(), format!("{RESULTS}/t.jsonl")];
-    let run = |checkout: &str, word: &str| -> Result<(String, String, String)> {
+    let run = |checkout: &str, identity: &str, word: &str| -> Result<(String, String, String)> {
         let root = scratch.path().join(checkout);
         fs::create_dir_all(&root)?;
         let runner = Runner::new(root.clone(), env.clone(), Duration::from_secs(120))?;
@@ -80,7 +86,7 @@ fn contract(environment: &Environment) -> Result<()> {
                 &["t".into()],
                 "manifest",
                 "sh",
-                &BTreeMap::from([("t".into(), "0".repeat(64))]),
+                &BTreeMap::from([("t".into(), identity.repeat(64))]),
             ),
         )?;
         runner.run(&argv(&["moon", "run", "probe:t"]), true)?;
@@ -90,8 +96,9 @@ fn contract(environment: &Environment) -> Result<()> {
         Ok((status, hash, output))
     };
     let named = |number: &str, error| failure(format!("the {number} run: {error}"));
-    let first = run("first", "computed").map_err(|error| named("first", error))?;
-    let second = run("second", "computed-again").map_err(|error| named("second", error))?;
+    let first = run("first", "0", "computed").map_err(|error| named("first", error))?;
+    let second = run("second", "0", "computed-again").map_err(|error| named("second", error))?;
+    let other = run("other", "1", "computed-anew").map_err(|error| named("third", error))?;
     let different = if first.0 != "passed" {
         format!("the first run reported `{}`, not `passed`", first.0)
     } else if second.0 != "cached" {
@@ -100,6 +107,15 @@ fn contract(environment: &Environment) -> Result<()> {
         "the two runs report different task hashes".into()
     } else if second.2 != first.2 {
         "the cached run did not restore the outputs of the first".into()
+    } else if other.0 != "passed" {
+        format!(
+            "a run with another identity reported `{}`, not `passed`",
+            other.0
+        )
+    } else if other.1 == first.1 {
+        "another identity gave the same task hash".into()
+    } else if other.2 == first.2 {
+        "a run with another identity left the outputs of the first".into()
     } else {
         return Ok(());
     };
@@ -115,8 +131,11 @@ mod tests {
     /// released moon has.
     const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 'moon 99.0.0'; exit 0; fi
-hash=$(printf 'a%.0s' $(seq 64))
-store=.moon/cache/outputs
+id=$(grep -o 'CCID_TOOL_IDENTITY": "[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$')
+[ "$FAULT" = ignores-inputs ] && id=$(printf '0%.0s' $(seq 64))
+hash=$id
+[ "$FAULT" = same-hash ] && hash=$(printf '0%.0s' $(seq 64))
+store=.moon/cache/outputs/$id
 if [ -f $store/done ] && [ "$FAULT" != never-cached ]; then
     status=cached
     [ "$FAULT" = other-hash ] && hash=$(printf 'b%.0s' $(seq 64))
@@ -136,6 +155,10 @@ printf '{"context":{"targetStates":{"probe:t":{"hash":"%s"}}},"actions":[{"node"
 "#;
 
     fn probe(fault: &str, store: &Path) -> std::result::Result<(), String> {
+        probe_as("moon 99.0.0", fault, store)
+    }
+
+    fn probe_as(version: &str, fault: &str, store: &Path) -> std::result::Result<(), String> {
         let tools = tempfile::tempdir().unwrap();
         let moon = tools.path().join("moon");
         // FAULT is written into the script: the probe passes moon only the environment of a real run.
@@ -147,15 +170,17 @@ printf '{"context":{"targetStates":{"probe:t":{"hash":"%s"}}},"actions":[{"node"
             ("PATH".into(), std::env::join_paths(paths).unwrap()),
             ("HOME".into(), tools.path().into()),
         ]);
-        usable(store, &env, "digest")
+        usable(store, &env, "digest", version)
     }
 
     #[test]
     fn a_moon_that_keeps_the_contract_is_used_whatever_its_version_and_asked_once() {
         let store = tempfile::tempdir().unwrap();
         probe("none", store.path()).unwrap();
-        // Remembered: a binary with this digest is not asked again.
+        // Remembered: the same binary reporting the same version is not asked again.
         probe("fails", store.path()).unwrap();
+        // The same binary on PATH, another moon behind it.
+        assert!(probe_as("moon 99.0.1", "fails", store.path()).is_err());
     }
 
     #[test]
@@ -171,6 +196,8 @@ printf '{"context":{"targetStates":{"probe:t":{"hash":"%s"}}},"actions":[{"node"
                 "no-restore",
                 "the second run: the declared outputs are missing",
             ),
+            ("ignores-inputs", "another identity reported `cached`"),
+            ("same-hash", "another identity gave the same task hash"),
         ] {
             let store = tempfile::tempdir().unwrap();
             let error = probe(fault, store.path()).unwrap_err();
@@ -185,6 +212,6 @@ printf '{"context":{"targetStates":{"probe:t":{"hash":"%s"}}},"actions":[{"node"
     fn real_moon() {
         let store = tempfile::tempdir().unwrap();
         let env: Environment = std::env::vars_os().collect();
-        usable(store.path(), &env, "real").unwrap();
+        usable(store.path(), &env, "real", "real").unwrap();
     }
 }

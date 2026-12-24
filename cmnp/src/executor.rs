@@ -117,6 +117,9 @@ pub struct Request {
 /// declaration) fails: cached work sees only the keyed environment.
 const UNDECLARED_HINT: &str = "this check was cached by default and ran with only its declared environment (cache_env); if it reads other variables, declare them in cache_env, or set cache_pure = false (or cache = false) to run it uncached";
 
+/// The same for a check that ran plain for lack of a usable moon; the reason follows.
+const REDUCED_HINT: &str = "this check ran uncached, but with the reduced environment of a cached run: only its declared variables (cache_env). If it reads other variables, declare them in cache_env, or set cache = false to give it the ordinary environment";
+
 /// Validate the selected checks before any execution: moon task names,
 /// repository-relative inputs, explicit outputs and tool probes.
 pub fn validate_selection(checks: &BTreeMap<String, Check>, selected: &[String]) -> Result<()> {
@@ -303,7 +306,8 @@ pub fn execute(request: &Request) -> Result<()> {
             event(measurement.clone());
             bypassed.push(measurement);
             if outcome.is_err() && without_moon && one.checks[name].cache_pure.is_none() {
-                event(json!({"event":"cache-hint","check":name,"hint":UNDECLARED_HINT}));
+                let hint = format!("{REDUCED_HINT} ({reason})");
+                event(json!({"event":"cache-hint","check":name,"hint":hint}));
             }
             outcome?;
         }
@@ -432,7 +436,13 @@ fn cache_bypass_reason(
         return Some("moon is unavailable; running ordinary checks".into());
     };
     let store = Path::new(&root);
-    if let Err(error) = moon_usable(&runner, store, &request.environment, probe_results) {
+    if let Err(error) = moon_usable(
+        &runner,
+        store,
+        &version,
+        &request.environment,
+        probe_results,
+    ) {
         *without_moon = true;
         return Some(format!("moon probe failed for {version}: {error}"));
     }
@@ -444,14 +454,15 @@ fn cache_bypass_reason(
 fn moon_usable(
     runner: &Runner,
     store: &Path,
+    version: &str,
     environment: &Environment,
     probe_results: &mut BTreeMap<Vec<String>, String>,
 ) -> std::result::Result<(), String> {
     let digest = crate::inputs::tool_digest("moon", runner, probe_results)
         .map_err(|error| error.to_string())?;
-    let asked = vec!["moon-probe".to_owned(), digest.clone()];
+    let asked = vec!["moon-probe".to_owned(), digest.clone(), version.to_owned()];
     let failed = probe_results.entry(asked).or_insert_with(|| {
-        moon_probe::usable(store, environment, &digest)
+        moon_probe::usable(store, environment, &digest, version)
             .err()
             .unwrap_or_default()
     });

@@ -102,5 +102,6 @@ LGPL-3.0-only WITH LGPL-3.0-linking-exception. The full text is in the letter's 
 
 - Persist only `.moon/cache/hashes` and `.moon/cache/outputs` between runs; the rest of `.moon/cache` holds absolute checkout paths and breaks the next run.
 - Put `$PROTO_HOME/bin` on PATH (not the proto shims); `git` must be on PATH for `proto install`.
+- Since moon 2.6.0 the hash manifests live in moon's own blob store, so the shared `hashes` directory stays empty. That is harmless today: a result is restored from the `outputs` archive alone, which the probe checks. A moon without those archives fails the probe.
 - Prune `.moon/cache/outputs` periodically (`moon clean --lifetime`).
 - An unreachable remote cache costs a 30 s connect timeout per task, then moon continues without it.
