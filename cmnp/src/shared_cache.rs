@@ -358,6 +358,7 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
             continue;
         }
         let output = output_digest(&root, &outputs)?;
+        let mut published = true;
         if let Some(expected) = &prior {
             let producer: serde_json::Value = serde_json::from_str(expected)?;
             if producer["outputs"] != output || producer["moon_hash"] != moon_hash {
@@ -366,11 +367,17 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
                 ));
             }
         } else {
-            guard.publish_success(Some(
+            published = store(
+                guard,
+                name,
+                &key,
                 json!({"outputs":output,"moon_hash":moon_hash,"computed":computed}).to_string(),
-            ))?;
+            );
         }
-        let record = json!({"event":"cache-check","check":name,"key":key,"native_hash":moon_hash,"status":status,"computed":computed,"duplicate_computations":duplicates,"wait_seconds":waited,"cpu_seconds":cpu});
+        let mut record = json!({"event":"cache-check","check":name,"key":key,"native_hash":moon_hash,"status":status,"computed":computed,"duplicate_computations":duplicates,"wait_seconds":waited,"cpu_seconds":cpu});
+        if !published {
+            record["published"] = false.into();
+        }
         event(record.clone());
         measurements.push(record);
     }
@@ -382,6 +389,20 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
     )?;
     event(summary);
     Ok(())
+}
+
+/// Store the success of a check that passed. Storing is optional: when it fails (the record was changed by somebody who did not hold the key the way we do, or the
+/// store cannot be written) the result stands, is said to be not stored, and the next identical request computes again.
+fn store(guard: content_key::Guard, name: &str, key: &str, producer: String) -> bool {
+    match guard.publish_success(Some(producer)) {
+        Ok(_) => true,
+        Err(error) => {
+            event(
+                json!({"event":"cache-publication-skipped","check":name,"key":key,"reason":error.to_string()}),
+            );
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -399,6 +420,18 @@ mod tests {
         assert!(error
             .downcast_ref::<crate::content_key::LedgerRefusal>()
             .is_some());
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_stored_is_not_a_failed_check() {
+        let shared = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let mut guard =
+            content_key::acquire(shared.path(), &key, std::time::Duration::from_secs(5)).unwrap();
+        guard.begin_compute().unwrap();
+        // Somebody else's doing: our running record is gone when we come to complete it.
+        fs::remove_file(shared.path().join(format!("{key}.json"))).unwrap();
+        assert!(!store(guard, "unit", &key, "producer".into()));
     }
 
     #[test]

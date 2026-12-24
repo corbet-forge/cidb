@@ -425,8 +425,9 @@ impl Guard {
             None if prior == 0 => {}
             Some(current)
                 if matches!(current.status, Status::Failed) && current.attempts == prior => {}
+            // Nothing has started: the caller runs the check without the ledger.
             _ => {
-                return Err(failure(
+                return Err(refusal(
                     "Attempt record changed under lock; refusing to start compute",
                 ))
             }
@@ -1118,6 +1119,17 @@ mod tests {
         let done = second.publish_success(None).unwrap();
         assert_eq!(done.attempts, 2);
         assert!(done.is_success());
+    }
+
+    /// An earlier release that does not take the key the way we do can write the record under our feet.
+    #[test]
+    fn a_record_changed_under_the_guard_refuses_the_ledger_not_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = fixture().key_hex().unwrap();
+        let mut guard = acquire(dir.path(), &key, Duration::from_secs(5)).unwrap();
+        write_running(dir.path(), &key, None);
+        let error = guard.begin_compute().unwrap_err();
+        assert!(error.downcast_ref::<LedgerRefusal>().is_some());
     }
 
     #[test]
