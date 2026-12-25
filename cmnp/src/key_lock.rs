@@ -132,6 +132,8 @@ impl Drop for KeyLock {
                 if still_named(file, &self.path).unwrap_or(false) {
                     let _ = fs::remove_file(&self.path);
                 }
+                // Closing is not enough: a child process being started elsewhere holds a copy of the open file until its program runs, and the lock with it.
+                let _ = file.unlock();
             }
             self.file = None;
         }
@@ -179,5 +181,17 @@ mod tests {
         assert!(KeyLock::try_acquire(&path).unwrap().is_none());
         drop(ours);
         assert!(!path.exists());
+    }
+
+    /// A process that is being started holds a copy of every open file for a moment; the lock is free all the same.
+    #[test]
+    fn a_released_lock_is_free_while_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.lock");
+        let mut before = Some(KeyLock::try_acquire(&path).unwrap().unwrap());
+        let copy = before.as_ref().unwrap().file.as_ref().unwrap().try_clone();
+        let ours = KeyLock::try_acquire_after(&path, || drop(before.take())).unwrap();
+        assert!(ours.is_some());
+        drop(copy.unwrap());
     }
 }
