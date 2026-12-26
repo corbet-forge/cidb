@@ -31,7 +31,9 @@ for lane in "$S"/*/; do
         r=$(dirname "$g")
         git -C "$r" rev-parse -q --verify origin/main >/dev/null 2>&1 || { echo "skip $n: $(basename "$r") has no origin/main"; ok=0; break; }
         # HEAD (the checked-out branch or detached commit) must be contained in origin/main
-        if [ -n "$(git -C "$r" rev-list -1 HEAD ^origin/main 2>/dev/null)" ]; then
+        # a git that cannot say is not "contained"
+        ahead=$(git -C "$r" rev-list -1 HEAD ^origin/main 2>/dev/null) || { echo "skip $n: $(basename "$r") cannot be compared with origin/main"; ok=0; break; }
+        if [ -n "$ahead" ]; then
             echo "skip $n: $(basename "$r") has unmerged work"; ok=0; break
         fi
     done < <(find "$lane" -maxdepth 3 -name .git -not -path '*/target*' 2>/dev/null)

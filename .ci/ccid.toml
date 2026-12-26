@@ -35,6 +35,7 @@ commands = [
   ["python3", "-I", "crst/test_xtask_bin.py"],
   ["bash", "crst/test-sccache-wrap.sh"],
   ["bash", "crst/test-sccache-cc.sh"],
+  ["bash", "crst/test-lane-cleanup.sh"],
 ]
 
 [jobs.verify]
