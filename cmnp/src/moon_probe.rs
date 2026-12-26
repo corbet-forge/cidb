@@ -48,7 +48,7 @@ fn contract(environment: &Environment) -> Result<()> {
     let run = |checkout: &str, identity: &str, word: &str| -> Result<(String, String, String)> {
         let root = scratch.path().join(checkout);
         fs::create_dir_all(&root)?;
-        let runner = Runner::new(root.clone(), env.clone(), Duration::from_secs(120))?;
+        let runner = Runner::asking(root.clone(), env.clone(), super::job_time(environment))?;
         runner.run(&argv(&["git", "init", "-q"]), true)?;
         runner.run(
             &argv(&[

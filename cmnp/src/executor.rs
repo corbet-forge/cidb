@@ -443,21 +443,22 @@ fn warning_line(environment: &Environment, reason: &str) -> Option<String> {
     ))
 }
 
-/// The runner of the questions asked before a cached run: 30 seconds for all of them, and for those that ran out of
-/// time 120 seconds more, both together no longer than the job has left (`CI_TIMEOUT` of this check).
+/// What the job has left: `CI_TIMEOUT` of this check, else the executor's default for it.
+pub(crate) fn job_time(environment: &Environment) -> Duration {
+    Duration::from_secs(
+        value(environment, "CI_TIMEOUT")
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(2700),
+    )
+}
+
+/// The runner of the questions asked before a cached run.
 fn preflight_runner(request: &Request) -> Result<Runner> {
-    let left = value(&request.environment, "CI_TIMEOUT")
-        .and_then(|seconds| seconds.parse().ok())
-        .map(Duration::from_secs);
-    let within = |wanted: Duration| left.map_or(wanted, |left| wanted.min(left));
-    let started = Instant::now();
-    let mut runner = Runner::new(
+    Runner::asking(
         request.repo.clone(),
         request.environment.clone(),
-        within(Duration::from_secs(30)),
-    )?;
-    runner.again = Some(started + within(Duration::from_secs(150)));
-    Ok(runner)
+        job_time(&request.environment),
+    )
 }
 
 /// Cache availability is a preflight decision, never a reason to skip product
@@ -1889,22 +1890,19 @@ mod tests {
     }
 
     #[test]
-    fn the_preflight_asks_again_and_no_longer_than_the_job_has_left() {
+    fn a_question_before_a_cached_run_has_the_jobs_time_and_no_shorter_one() {
         let directory = tempfile::tempdir().unwrap();
-        let again = |timeout: &str| {
+        let left = |timeout: &str| {
             let mut environment = Environment::new();
             environment.insert("CI_TIMEOUT".into(), timeout.into());
             let asked = request(Check::default(), environment, directory.path());
             let before = Instant::now();
             let runner = preflight_runner(&asked).unwrap();
-            runner
-                .again
-                .expect("asked again")
-                .duration_since(before)
-                .as_secs()
+            assert_eq!(runner.quiet, Some(crate::process::STUCK));
+            runner.deadline.duration_since(before).as_secs()
         };
-        assert!((149..=150).contains(&again("2700")));
-        assert!((59..=60).contains(&again("60")));
+        assert!((2699..=2700).contains(&left("2700")));
+        assert!((59..=60).contains(&left("60")));
     }
 
     #[test]

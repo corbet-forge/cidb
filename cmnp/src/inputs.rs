@@ -7,7 +7,6 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub fn file_digest(path: &Path) -> Result<String> {
@@ -192,7 +191,7 @@ fn leaves(root: &Path, path: &Path, result: &mut BTreeMap<String, Leaf>) -> Resu
 pub fn source_digest(root: &Path, check: &Check, env: &Environment) -> Result<String> {
     let metadata = tempfile::tempdir()?;
     let mut git = vec!["git".into(), "-c".into(), "core.hooksPath=/dev/null".into()];
-    let runner = Runner::new(root.into(), env.clone(), Duration::from_secs(120))?;
+    let runner = Runner::asking(root.into(), env.clone(), crate::executor::job_time(env))?;
     if !root.join(".git").exists() {
         git.extend([
             "--git-dir".into(),
@@ -1124,6 +1123,7 @@ pub fn execution_environment(check: &Check, env: &Environment) -> Environment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// A small rustup-shaped toolchain with fixed modification times, so that two copies are equal.
     fn fake_sysroot(parent: &Path) -> PathBuf {
