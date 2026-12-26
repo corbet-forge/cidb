@@ -58,7 +58,7 @@ if [ ${#uniq[@]} = 1 ]; then
     for s in $(siblings "$f"); do cp -- "$(dirname "$f")/$s" "$work/$s"; done
     url="(the shell's own pin)"
 else
-    # One pin: every shell names the same nixpkgs tarball (infra checks/ci-toolchain.nix holds the expected revision).
+    # One pin: every shell names the same nixpkgs tarball (the host configuration's toolchain check holds the expected revision).
     pins=$(for l in "${uniq[@]}"; do f="${l#* }"
         printf '%s %s\n' "$(grep -oE 'https://github.com/NixOS/nixpkgs/archive/[0-9a-f]{40}\.tar\.gz' "$f" | sort -u | tr '\n' ' ')" \
                          "$(grep -oE 'sha256-[A-Za-z0-9+/=]+' "$f" | sort -u | tr '\n' ' ')"; done | sort -u)

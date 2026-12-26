@@ -822,7 +822,7 @@ const PLUMBING: &[&str] = &[
     // declared environment of the check) and the task verifies the files against it, so the location is forwarded and
     // never keyed.
     "CCID_RESOLVED_LOCKS",
-    // The machine's heavy-eval lock file (infra tools/heavy-lock: `HEAVY_LOCK`, else the CI runner slot's own pool file `CCID_HEAVY_LOCK`). A tool a check runs takes the same lock the
+    // The machine's heavy-eval lock file (`HEAVY_LOCK`, else the CI runner slot's own pool file `CCID_HEAVY_LOCK`). A tool a check runs takes the same lock the
     // caller would, so the name is forwarded; it names a machine and a slot, not the check, so it is never keyed (a per-slot value would otherwise give every slot its own cache key).
     "CCID_HEAVY_LOCK",
     "HEAVY_LOCK",

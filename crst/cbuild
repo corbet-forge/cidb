@@ -50,8 +50,8 @@ fi
 # CI's check-shell, DEFAULT ON since then: every lane build gets the C toolchain AND the native libraries of
 # the ONE check-shell all 68 repos and the runner use (ds-oneshell; CMTY_CHECK_SHELL_FILE overrides, else the lane's
 # .ci/check-shell.nix files, which are that one shell now), evaluated once and cached by check-shell-env. Never half of it.
-# Conditions met: kache release-identity keys (infra 739adb672), ds-oneshell, wild-cc M1-M3 (infra 59127dcf), and kache's
-# linker-identity memo fix (infra 7cbf4b8d5: 16 of 18 probe units equal the runner's, serde_derive included). Measured
+# Conditions met: kache release-identity keys, ds-oneshell, wild-cc M1-M3, and kache's
+# linker-identity memo fix (16 of 18 probe units equal the runner's, serde_derive included). Measured
 # (the evaluation notes/checkshell.md §6.3): a cold build in the shell costs 745 vs 1,407 CPU-s on the host (594 remote hits).
 # CMTY_CHECK_SHELL=0 builds with the host toolchain for one call.
 if [ "${CMTY_CHECK_SHELL:-1}" = 1 ]; then

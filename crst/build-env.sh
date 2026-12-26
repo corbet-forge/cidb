@@ -63,7 +63,7 @@ if [ -n "$_csandbox_shims" ] && [ -d "$_csandbox_shims" ]; then
 fi
 unset _csandbox_shims
 # Downloads through the fleet's cache fronts (downloads are slow, so they are cached). ONE source for lanes and CI: Home Manager writes ~/.config/fleet/fetch-env.sh, CI gets the same attrset
-# (infra lib/ci-language-caches.nix `environment`). It sets only download bases (WASM_BINDGEN_DOWNLOAD_BASE, *_GIT_URL,
+# (as the `environment` of its language caches). It sets only download bases (WASM_BINDGEN_DOWNLOAD_BASE, *_GIT_URL,
 # RUSTUP_DIST_SERVER, npm/bun/pip registries): no compiler or cargo key changes. Harmless until the file exists.
 # `if`, not `[ … ] && .`: this is the file's last command, and callers test the status of sourcing it (cbuild exits 1).
 if [ -r "$HOME/.config/fleet/fetch-env.sh" ]; then . "$HOME/.config/fleet/fetch-env.sh"; fi
