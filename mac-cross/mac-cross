@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""mac-cross: build, lipo and ad-hoc sign macOS artifacts of a Rust repository from Linux.
+
+A repository opts in with ONE data file, `.ci/mac-cross.toml` (see README.md next to this script); there is no
+other per-repository code. The toolchain (zig, cargo-zigbuild, rcodesign, llvm-lipo/otool, rustup), the macOS SDK and
+the zig shim come from the package that wraps this script, so every host of a deployer builds with the same bytes. Environment set by the wrapper:
+
+  MAC_CROSS_SDK    the SDK tree (SDKROOT for the link)
+  MAC_CROSS_SHIM   the zig shim (cargo-zigbuild's CARGO_ZIGBUILD_ZIG_PATH)
+  MAC_CROSS_ZIG    the real zig the shim execs
+  MAC_CROSS_SDK_PIN  sdk.json (version, hash, provenance), recorded in the manifest
+
+Commands:
+  mac-cross build  [--config FILE] [--out DIR] [--only NAME]... [--dry-run]
+  mac-cross doctor                       print the pinned tools, the SDK and its hash; exit 1 when one is missing
+  mac-cross check  [--config FILE]       validate the data file only
+  mac-cross normalize FILE...            give Mach-O files a content-derived LC_UUID (build does this before signing)
+
+Never turns a missing input into a pass: an unknown key, a missing tool, a slice whose minos is not the declared
+one, or a signature that did not take is an error.
+"""
+import argparse
+import hashlib
+import json
+import os
+import resource
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+
+TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+ARTIFACT_KEYS = {"name", "kind", "package", "bin", "features", "no_default_features", "profile", "env", "targets"}
+TOP_KEYS = {"schema", "min_macos", "targets", "universal", "sign", "locked", "artifact"}
+
+
+class Fail(Exception):
+    pass
+
+
+def die(msg):
+    print(f"mac-cross: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    except FileNotFoundError:
+        raise Fail(f"{path}: not found (a repository opts in with .ci/mac-cross.toml)")
+    except tomllib.TOMLDecodeError as e:
+        raise Fail(f"{path}: {e}")
+    unknown = set(raw) - TOP_KEYS
+    if unknown:
+        raise Fail(f"{path}: unknown keys {sorted(unknown)}")
+    if raw.get("schema") != 1:
+        raise Fail(f"{path}: schema must be 1")
+    cfg = {
+        "min_macos": raw.get("min_macos", "11.0"),
+        "targets": list(raw.get("targets", TARGETS)),
+        "sign": raw.get("sign", "adhoc"),
+        "locked": raw.get("locked", True),
+        "artifact": [],
+    }
+    if not isinstance(cfg["min_macos"], str) or not cfg["min_macos"].replace(".", "").isdigit():
+        raise Fail(f"{path}: min_macos must be a version string like \"11.0\"")
+    bad = [t for t in cfg["targets"] if t not in TARGETS]
+    if bad or not cfg["targets"]:
+        raise Fail(f"{path}: targets must be a non-empty subset of {list(TARGETS)}")
+    cfg["universal"] = raw.get("universal", len(cfg["targets"]) == 2)
+    if cfg["universal"] and set(cfg["targets"]) != set(TARGETS):
+        raise Fail(f"{path}: universal needs both targets")
+    if cfg["sign"] not in ("adhoc", "none"):
+        raise Fail(f"{path}: sign must be \"adhoc\" or \"none\"")
+    arts = raw.get("artifact", [])
+    if not arts:
+        raise Fail(f"{path}: no [[artifact]] declared")
+    seen = set()
+    for i, a in enumerate(arts):
+        where = f"{path}: artifact #{i + 1}"
+        unknown = set(a) - ARTIFACT_KEYS
+        if unknown:
+            raise Fail(f"{where}: unknown keys {sorted(unknown)}")
+        name = a.get("name")
+        if not name or "/" in name:
+            raise Fail(f"{where}: name is required and must not contain a slash")
+        if name in seen:
+            raise Fail(f"{where}: duplicate name {name}")
+        seen.add(name)
+        kind = a.get("kind", "bin")
+        if kind not in ("bin", "tests"):
+            raise Fail(f"{where}: kind must be \"bin\" or \"tests\"")
+        if kind == "bin" and not (a.get("bin") or a.get("package")):
+            raise Fail(f"{where}: a bin artifact needs bin or package")
+        env = a.get("env", {})
+        for t, vals in env.items():
+            if t not in TARGETS or not isinstance(vals, dict) or not all(isinstance(v, str) for v in vals.values()):
+                raise Fail(f"{where}: env.<target> tables of strings only, targets {list(TARGETS)}")
+        targets = list(a.get("targets", []))
+        if any(t not in cfg["targets"] for t in targets):
+            raise Fail(f"{where}: targets must be a subset of the file's targets {cfg['targets']}")
+        cfg["artifact"].append({
+            "name": name,
+            "targets": targets,
+            "kind": kind,
+            "package": a.get("package"),
+            "bin": a.get("bin"),
+            "features": list(a.get("features", [])),
+            "no_default_features": bool(a.get("no_default_features", False)),
+            "profile": a.get("profile", "release" if kind == "bin" else "dev"),
+            "env": env,
+        })
+    return cfg
+
+
+def sh(cmd, env=None, capture=False, check=True):
+    print("+ " + " ".join(cmd), file=sys.stderr, flush=True)
+    r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE if capture else None, text=True)
+    if check and r.returncode != 0:
+        raise Fail(f"{cmd[0]} failed with exit status {r.returncode}")
+    return r
+
+
+def tool_version(cmd):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        text = [t.strip() for t in (out.stdout or out.stderr).strip().splitlines()]
+        return next((t for t in text if "version" in t.lower()), text[0] if text else "?")
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def pinned_tools():
+    return {
+        "zig": tool_version([os.environ.get("MAC_CROSS_ZIG", "zig"), "version"]),
+        "cargo-zigbuild": tool_version(["cargo-zigbuild", "--version"]),
+        "rcodesign": tool_version(["rcodesign", "--version"]),
+        "llvm-lipo": tool_version(["llvm-lipo", "--version"]),
+        "llvm-otool": tool_version(["llvm-otool", "--version"]),
+        "rustup": tool_version(["rustup", "--version"]),
+    }
+
+
+def environment():
+    sdk = os.environ.get("MAC_CROSS_SDK")
+    shim = os.environ.get("MAC_CROSS_SHIM")
+    zig = os.environ.get("MAC_CROSS_ZIG")
+    if not (sdk and shim and zig):
+        raise Fail("MAC_CROSS_SDK, MAC_CROSS_SHIM and MAC_CROSS_ZIG must be set (run the nix package, not the bare script)")
+    for p in (sdk, shim, zig):
+        if not os.path.exists(p):
+            raise Fail(f"{p}: missing")
+    pin = {}
+    if os.environ.get("MAC_CROSS_SDK_PIN"):
+        with open(os.environ["MAC_CROSS_SDK_PIN"]) as f:
+            pin = json.load(f)
+    return sdk, shim, zig, pin
+
+
+def cmd_doctor(_args):
+    sdk, shim, zig, pin = environment()
+    tools = pinned_tools()
+    missing = [k for k, v in tools.items() if v is None]
+    print(json.dumps({"tools": tools, "sdk": sdk, "sdk_version": pin.get("version"), "sdk_hash": pin.get("hash"),
+                      "shim": shim}, indent=2))
+    frameworks = os.path.join(sdk, "System/Library/Frameworks")
+    if not os.path.isdir(os.path.join(frameworks, "Security.framework")) or not os.path.exists(os.path.join(sdk, "usr/lib/libSystem.tbd")):
+        die(f"{sdk} does not look like a macOS SDK (no Security.framework / libSystem.tbd)")
+    if missing:
+        die(f"missing tools: {missing}")
+
+
+def ensure_rust_targets(targets, env):
+    if shutil.which("rustup", path=env["PATH"]) is None:
+        raise Fail("rustup is not on PATH")
+    have = sh(["rustup", "target", "list", "--installed"], env=env, capture=True).stdout.split()
+    for t in targets:
+        if t not in have:
+            sh(["rustup", "target", "add", t], env=env)
+
+
+def cargo_cmd(art, target, cfg, extra):
+    cmd = ["cargo", "zigbuild"]
+    if art["kind"] == "tests":
+        cmd += ["--tests", "--message-format=json-render-diagnostics"]
+    if art["profile"] == "release":
+        cmd += ["--release"]
+    elif art["profile"] != "dev":
+        cmd += ["--profile", art["profile"]]
+    cmd += ["--target", target]
+    if cfg["locked"]:
+        cmd += ["--locked"]
+    if art["package"]:
+        cmd += ["-p", art["package"]]
+    if art["kind"] == "bin" and art["bin"]:
+        cmd += ["--bin", art["bin"]]
+    if art["features"]:
+        cmd += ["--features", ",".join(art["features"])]
+    if art["no_default_features"]:
+        cmd += ["--no-default-features"]
+    return cmd + extra
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def minos_of(path):
+    """LC_BUILD_VERSION minos of every slice. llvm-otool prints only one slice of a fat file, so one call per architecture."""
+    archs = subprocess.run(["llvm-lipo", "-archs", path], capture_output=True, text=True, check=True).stdout.split()
+    result = []
+    for arch in archs:
+        cmd = ["llvm-otool", "-l", path] if len(archs) == 1 else ["llvm-otool", "-arch", arch, "-l", path]
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.splitlines()
+        for i, line in enumerate(out):
+            if line.strip() == "cmd LC_BUILD_VERSION":
+                result.append(next((b.split()[1] for b in out[i:i + 8] if b.strip().startswith("minos ")), None))
+                break
+        else:
+            result.append(None)
+    return result
+
+
+def normalize_uuid(path):
+    """zig gives every link a fresh LC_UUID (the only difference between two builds of the same inputs, plus the code-signature hash
+    zig computes over it). Replace it, in place and in every slice, by the first 16 bytes of the sha256 of the slice with the UUID and
+    the code-signature blob left out: the same inputs then give the same bytes, signed or not."""
+    with open(path, "r+b") as f:
+        data = bytearray(f.read())
+        base_offsets = []
+        magic = struct.unpack_from(">I", data, 0)[0]
+        if magic == 0xCAFEBABE:  # fat: archs at offset 8, 20 bytes each (cputype, cpusubtype, offset, size, align), big endian
+            n = struct.unpack_from(">I", data, 4)[0]
+            base_offsets = [(struct.unpack_from(">I", data, 8 + 20 * i + 8)[0], struct.unpack_from(">I", data, 8 + 20 * i + 12)[0]) for i in range(n)]
+        else:
+            base_offsets = [(0, len(data))]
+        patched = 0
+        for off, size in base_offsets:
+            if struct.unpack_from("<I", data, off)[0] != 0xFEEDFACF:
+                raise Fail(f"{path}: slice at {off} is not a 64-bit little-endian Mach-O")
+            ncmds = struct.unpack_from("<I", data, off + 16)[0]
+            pos = off + 32
+            uuid_at = None
+            sig = None
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", data, pos)
+                if cmd == 0x1B:
+                    uuid_at = pos + 8
+                elif cmd == 0x1D:
+                    sig = struct.unpack_from("<II", data, pos + 8)
+                pos += cmdsize
+            if uuid_at is None:
+                continue
+            h = hashlib.sha256()
+            end = off + size
+            cut = [(uuid_at, uuid_at + 16)]
+            if sig:
+                cut.append((off + sig[0], off + sig[0] + sig[1]))
+            cur = off
+            for a, b in sorted(cut):
+                h.update(data[cur:a])
+                cur = b
+            h.update(data[cur:end])
+            data[uuid_at:uuid_at + 16] = h.digest()[:16]
+            patched += 1
+        f.seek(0)
+        f.write(data)
+    if not patched:
+        raise Fail(f"{path}: no LC_UUID found")
+
+
+def sign_adhoc(src, dst):
+    # the identifier is the destination's name, never the temporary input's (rcodesign defaults to the input file name, and keeps zig's
+    # own for an arm64 slice that zig already signed): two builds of the same inputs then sign to the same bytes
+    sh(["rcodesign", "sign", "--binary-identifier", os.path.basename(dst), src, dst])
+    sig = subprocess.run(["rcodesign", "print-signature-info", dst], capture_output=True, text=True)
+    if "ADHOC" not in (sig.stdout + sig.stderr).upper():
+        raise Fail(f"{dst}: no ad-hoc signature after rcodesign sign")
+
+
+def artifact_targets(art, cfg):
+    return art["targets"] or cfg["targets"]
+
+
+def build_artifact(art, cfg, out_dir, env, extra, manifest):
+    produced = {}
+    raw = {}
+    for target in artifact_targets(art, cfg):
+        e = dict(env)
+        e.update(art["env"].get(target, {}))
+        cmd = cargo_cmd(art, target, cfg, extra)
+        t0 = time.time()
+        if art["kind"] == "tests":
+            r = sh(cmd, env=e, capture=True)
+            files = []
+            for line in r.stdout.splitlines():
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test"):
+                    files.append(m["executable"])
+            if not files:
+                raise Fail(f"{art['name']} {target}: cargo built no test executable")
+        else:
+            sh(cmd, env=e)
+            profile_dir = "release" if art["profile"] == "release" else ("debug" if art["profile"] == "dev" else art["profile"])
+            tdir = os.environ.get("CARGO_TARGET_DIR", "target")
+            files = [os.path.join(tdir, target, profile_dir, art["bin"] or art["package"])]
+            if not os.path.isfile(files[0]):
+                raise Fail(f"{art['name']} {target}: expected {files[0]}")
+        for f in files:
+            normalize_uuid(f)
+        dest = os.path.join(out_dir, art["name"], target)
+        os.makedirs(dest, exist_ok=True)
+        produced[target] = []
+        raw[target] = files
+        for f in files:
+            d = os.path.join(dest, os.path.basename(f))
+            if cfg["sign"] == "adhoc":
+                sign_adhoc(f, d)
+            else:
+                shutil.copyfile(f, d)
+                os.chmod(d, 0o755)
+            minos = minos_of(d)
+            if not minos or any(m != cfg["min_macos"] for m in minos):
+                raise Fail(f"{d}: minos {minos}, declared {cfg['min_macos']}")
+            produced[target].append(d)
+            manifest["files"].append({"artifact": art["name"], "target": target, "path": os.path.relpath(d, out_dir),
+                                      "sha256": sha256(d), "bytes": os.path.getsize(d), "minos": minos[0],
+                                      "seconds": round(time.time() - t0, 1)})
+    if art["kind"] == "bin" and cfg["universal"] and set(artifact_targets(art, cfg)) == set(TARGETS):
+        # lipo the unsigned linker outputs of the two slices, then sign the fat file once (a signature is per file)
+        a, x = (raw[t][0] for t in TARGETS)
+        fat = os.path.join(out_dir, art["name"], "universal2", os.path.basename(a))
+        os.makedirs(os.path.dirname(fat), exist_ok=True)
+        tmp = fat + ".unsigned"
+        sh(["llvm-lipo", "-create", "-output", tmp, a, x])
+        if cfg["sign"] == "adhoc":
+            sign_adhoc(tmp, fat)
+            os.unlink(tmp)
+        else:
+            os.replace(tmp, fat)
+        minos = minos_of(fat)
+        if len(minos) != 2 or any(m != cfg["min_macos"] for m in minos):
+            raise Fail(f"{fat}: minos {minos}, declared {cfg['min_macos']} on two slices")
+        manifest["files"].append({"artifact": art["name"], "target": "universal2", "path": os.path.relpath(fat, out_dir),
+                                  "sha256": sha256(fat), "bytes": os.path.getsize(fat), "minos": minos[0]})
+
+
+def cmd_build(args):
+    cfg = load_config(args.config)
+    only = set(args.only or [])
+    arts = [a for a in cfg["artifact"] if not only or a["name"] in only]
+    if only and len(arts) != len(only):
+        raise Fail(f"--only names an artifact the data file does not declare: {sorted(only - {a['name'] for a in arts})}")
+    out_dir = args.out or os.path.join(os.environ.get("CARGO_TARGET_DIR", "target"), "mac-cross")
+    sdk, shim, zig, pin = environment()
+    env = dict(os.environ)
+    env.update(SDKROOT=sdk, CARGO_ZIGBUILD_ZIG_PATH=shim, ZIG_REAL=zig, ZIG_MACOS_MIN=cfg["min_macos"],
+               MACOSX_DEPLOYMENT_TARGET=cfg["min_macos"])
+    if args.dry_run:
+        for a in arts:
+            for t in artifact_targets(a, cfg):
+                print(" ".join(f"{k}={v}" for k, v in sorted(a["env"].get(t, {}).items())), *cargo_cmd(a, t, cfg, args.cargo_args))
+        return
+    missing = [k for k, v in pinned_tools().items() if v is None]
+    if missing:
+        raise Fail(f"missing tools: {missing}")
+    ensure_rust_targets(sorted({t for a in arts for t in artifact_targets(a, cfg)}), env)
+    os.makedirs(out_dir, exist_ok=True)
+    manifest = {"schema": 1, "min_macos": cfg["min_macos"], "tools": pinned_tools(), "sdk": {"version": pin.get("version"),
+                "hash": pin.get("hash"), "path": sdk}, "rustc": tool_version(["rustc", "--version"]), "files": []}
+    t0 = time.time()
+    for a in arts:
+        build_artifact(a, cfg, out_dir, env, args.cargo_args, manifest)
+    manifest["seconds"] = round(time.time() - t0, 1)
+    with open(os.path.join(out_dir, "mac-cross.json"), "w") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+    with open(os.path.join(out_dir, "SHA256SUMS"), "w") as f:
+        for m in manifest["files"]:
+            f.write(f"{m['sha256']}  {m['path']}\n")
+    print(f"mac-cross: {len(manifest['files'])} files in {out_dir} ({manifest['seconds']} s)", file=sys.stderr)
+
+
+def raise_fd_limit():
+    """zig keeps every object file of a link open: a crate with hundreds of codegen units fails with ProcessFdQuotaExceeded at the
+    usual soft limit of 1024 (seen on a large crate, 2026-11-10). The soft limit goes to the hard one; cargo and zig inherit it."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = hard if hard != resource.RLIM_INFINITY else 1 << 20
+    if soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+
+
+def main():
+    raise_fd_limit()
+    p = argparse.ArgumentParser(prog="mac-cross", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("--config", default=".ci/mac-cross.toml")
+    b.add_argument("--out")
+    b.add_argument("--only", action="append")
+    b.add_argument("--dry-run", action="store_true")
+    b.add_argument("cargo_args", nargs="*", help="after --: extra arguments for every cargo zigbuild call")
+    sub.add_parser("doctor")
+    n = sub.add_parser("normalize", help="replace the LC_UUID of Mach-O files by a content-derived one (what build does before signing)")
+    n.add_argument("files", nargs="+")
+    c = sub.add_parser("check")
+    c.add_argument("--config", default=".ci/mac-cross.toml")
+    args = p.parse_args()
+    try:
+        if args.cmd == "doctor":
+            cmd_doctor(args)
+        elif args.cmd == "normalize":
+            for f in args.files:
+                normalize_uuid(f)
+        elif args.cmd == "check":
+            cfg = load_config(args.config)
+            print(f"{args.config}: ok ({len(cfg['artifact'])} artifacts, targets {','.join(cfg['targets'])}, min macOS {cfg['min_macos']})")
+        else:
+            cmd_build(args)
+    except Fail as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "_comment": "The macOS SDK the fleet links against, pinned twice: nixpkgs' apple-sdk fixed-output source must hash to exactly this (checked at evaluation in default.nix), and flake.lock pins the nixpkgs that carries it. Provenance (nixpkgs pkgs/by-name/ap/apple-sdk/metadata/versions.json): Apple's public Command Line Tools SDK package on swcdn.apple.com, no Apple account, unpacked with pbzx + cpio, bin/ share/ and the Perl tree removed; cache.nixos.org serves the unpacked NAR (28 MiB), so a build host never contacts Apple. The hash is the NAR hash of the unpacked tree.",
+  "major": "14",
+  "version": "14.4",
+  "hash": "sha256-QozDiwY0Czc0g45vPD7G4v4Ra+3DujCJbSads3fJjjM=",
+  "source": "https://swcdn.apple.com/content/downloads/14/48/052-59890-A_I0F5YGAY0Y/p9n40hio7892gou31o1v031ng6fnm9sb3c/CLTools_macOSNMOS_SDK.pkg"
+}

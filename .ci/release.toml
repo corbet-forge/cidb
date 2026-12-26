@@ -9,5 +9,6 @@ platforms = ["linux-x86_64"]
 build = ["ccid", "check", "--repo", ".", "--check", "release-build"]
 
 [program.artifacts]
-# Beside the binary: the wild-cc driver and its real-link test (wild-cc/, shell, nothing compiled). A change of wild-cc is a ccmp release.
-linux-x86_64 = ["ccmp-v{version}-x86_64-unknown-linux-musl", "wild-cc-v{version}", "test-wild-cc-v{version}.sh"]
+# Beside the binary: the wild-cc driver and its real-link test (wild-cc/, shell, nothing compiled) and
+# mac-cross (mac-cross/, Python and shell). A change of either is a ccmp release.
+linux-x86_64 = ["ccmp-v{version}-x86_64-unknown-linux-musl", "wild-cc-v{version}", "test-wild-cc-v{version}.sh", "mac-cross-v{version}.tar.gz"]

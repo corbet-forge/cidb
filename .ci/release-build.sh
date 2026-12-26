@@ -4,6 +4,7 @@
 #          ccmp-v<version>-x86_64-unknown-linux-musl.
 #   wild-cc  the link driver as it stands in wild-cc/, its two placeholders unfilled (wild-cc-v<version>), and the real-link test a
 #          packager runs on the installed driver (test-wild-cc-v<version>.sh). Nothing is compiled.
+#   mac-cross  the files of mac-cross/ (script, zig shim, SDK pin, install check, README) as mac-cross-v<version>.tar.gz.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
@@ -53,3 +54,5 @@ env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
 for pair in "wild-cc:wild-cc-v$CIDR_RELEASE_VERSION" "test-wild-cc.sh:test-wild-cc-v$CIDR_RELEASE_VERSION.sh"; do
   install -m 0755 "$work/wild-cc/${pair%%:*}" "$CIDR_RELEASE_DIR/${pair#*:}"
 done
+# mac-cross, from the same tree. Fixed order, owner and time, so the same commit gives the same archive.
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$work" -cf - mac-cross | gzip -n > "$CIDR_RELEASE_DIR/mac-cross-v$CIDR_RELEASE_VERSION.tar.gz"
