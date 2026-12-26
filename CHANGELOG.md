@@ -1,7 +1,8 @@
 # Unreleased
 
-- A version probe before a cached run that runs out of time (30 seconds for all of them together) is asked once more with
-  120 seconds of its own, instead of the check losing its result cache on a loaded machine.
+- A version probe before a cached run that runs out of time (30 seconds for all of them together) is asked once more, with
+  120 seconds for all of them together and never past the job's own limit, instead of the check losing its result cache on
+  a loaded machine. A probe that does not answer leaves the check uncached; it was written into the key as "probe failed".
 
 # ccmp 0.1.1
 

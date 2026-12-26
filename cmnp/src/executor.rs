@@ -443,6 +443,23 @@ fn warning_line(environment: &Environment, reason: &str) -> Option<String> {
     ))
 }
 
+/// The runner of the questions asked before a cached run: 30 seconds for all of them, and for those that ran out of
+/// time 120 seconds more, both together no longer than the job has left (`CI_TIMEOUT` of this check).
+fn preflight_runner(request: &Request) -> Result<Runner> {
+    let left = value(&request.environment, "CI_TIMEOUT")
+        .and_then(|seconds| seconds.parse().ok())
+        .map(Duration::from_secs);
+    let within = |wanted: Duration| left.map_or(wanted, |left| wanted.min(left));
+    let started = Instant::now();
+    let mut runner = Runner::new(
+        request.repo.clone(),
+        request.environment.clone(),
+        within(Duration::from_secs(30)),
+    )?;
+    runner.again = Some(started + within(Duration::from_secs(150)));
+    Ok(runner)
+}
+
 /// Cache availability is a preflight decision, never a reason to skip product
 /// checks or to replay an already-started computation after an error.
 /// `probe_results` holds the toolchain version reports already read in this run: every check of
@@ -476,16 +493,8 @@ fn cache_bypass_reason(
     if let Err(error) = tempfile::NamedTempFile::new_in(&root) {
         return Some(format!("result-cache storage is not writable: {error}"));
     }
-    let runner = match Runner::new(
-        request.repo.clone(),
-        request.environment.clone(),
-        Duration::from_secs(30),
-    ) {
-        // Every command of this runner only asks; see `Runner::again`.
-        Ok(mut runner) => {
-            runner.again = Some(Duration::from_secs(120));
-            runner
-        }
+    let runner = match preflight_runner(request) {
+        Ok(runner) => runner,
         Err(error) => return Some(format!("cache preflight unavailable: {error}")),
     };
     if check.kind == "nix" {
@@ -801,7 +810,12 @@ fn tool_identity(
                         probe_results.insert(probe.clone(), fresh.clone());
                         fresh
                     }
-                    Err(_) => "probe failed".to_owned(),
+                    // Only the tool's own refusal is part of what it is. One that did not answer is not known, and
+                    // then neither is this identity.
+                    Err(error) if crate::process::exited_unsuccessfully(error.as_ref()) => {
+                        "probe failed".to_owned()
+                    }
+                    Err(error) => return Err(error),
                 },
             };
             parts.push(format!("{}: {reported}", serde_json::to_string(&probe)?));
@@ -1842,6 +1856,55 @@ mod tests {
             &mut shared
         )
         .is_err());
+    }
+
+    /// A tool that does not answer in time leaves the identity unknown; one that refuses is part of it (above).
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_does_not_answer_gives_no_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let git = directory.path().join("git");
+        fs::write(&git, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut environment = Environment::new();
+        environment.insert("PATH".into(), directory.path().as_os_str().to_owned());
+        let runner = Runner::new(
+            directory.path().into(),
+            environment.clone(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let check: Check = toml::from_str("kind = 'commands'\ncommands = [['git']]").unwrap();
+        let tool = std::env::current_exe().unwrap();
+        let identity = tool_identity(
+            &runner,
+            &check,
+            &environment,
+            tool.to_str().unwrap(),
+            "revision",
+            &mut BTreeMap::new(),
+        );
+        assert!(identity.is_err(), "{identity:?}");
+    }
+
+    #[test]
+    fn the_preflight_asks_again_and_no_longer_than_the_job_has_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let again = |timeout: &str| {
+            let mut environment = Environment::new();
+            environment.insert("CI_TIMEOUT".into(), timeout.into());
+            let asked = request(Check::default(), environment, directory.path());
+            let before = Instant::now();
+            let runner = preflight_runner(&asked).unwrap();
+            runner
+                .again
+                .expect("asked again")
+                .duration_since(before)
+                .as_secs()
+        };
+        assert!((149..=150).contains(&again("2700")));
+        assert!((59..=60).contains(&again("60")));
     }
 
     #[test]

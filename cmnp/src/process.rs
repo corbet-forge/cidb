@@ -19,10 +19,16 @@ pub struct Runner {
     pub root: PathBuf,
     pub environment: Environment,
     pub(crate) deadline: Instant,
-    /// For a runner whose captured commands only ask (versions, paths): one that ran out of time is asked once more, with
-    /// this much time of its own. A loaded machine then answers late instead of losing the check's cached result. An
-    /// answer is never remembered from here, and a command that fails is not asked again.
-    pub(crate) again: Option<Duration>,
+    /// For a runner whose captured commands only ask (versions, paths): one that ran out of time is asked once more, until
+    /// this second deadline, which all commands of the runner share. A loaded machine then answers late instead of losing
+    /// the check's cached result. An answer is never remembered from here, and a command that fails is not asked again.
+    pub(crate) again: Option<Instant>,
+}
+
+/// Whether a command ran and ended with its own non-zero status: the one failure that says something about the tool,
+/// not about this moment.
+pub(crate) fn exited_unsuccessfully(error: &(dyn std::error::Error + Send + Sync)) -> bool {
+    error.to_string().contains(" failed: exit status: ")
 }
 
 struct OwnedChild(Box<dyn ChildWrapper>);
@@ -54,15 +60,17 @@ impl Runner {
         let Some(again) = self.again else {
             return answer;
         };
+        let now = Instant::now();
         if answer.is_ok()
             || !capture
             || INTERRUPTED.load(Ordering::SeqCst)
-            || Instant::now() < self.deadline
+            || now < self.deadline
+            || now >= again
         {
             return answer;
         }
-        self.command_event(json!({"event":"probe-again", "executable":argv.first().and_then(|a| Path::new(a).file_name()).map(|s| s.to_string_lossy()), "seconds":again.as_secs()}));
-        Self::new(self.root.clone(), self.environment.clone(), again)?.run_once(argv, capture)
+        self.command_event(json!({"event":"probe-again", "executable":argv.first().and_then(|a| Path::new(a).file_name()).map(|s| s.to_string_lossy()), "seconds":(again - now).as_secs()}));
+        Self::new(self.root.clone(), self.environment.clone(), again - now)?.run_once(argv, capture)
     }
 
     fn run_once(&self, argv: &[String], capture: bool) -> Result<String> {
@@ -202,7 +210,7 @@ mod tests {
         let environment = std::env::vars_os().collect();
         let mut runner =
             Runner::new(root.into(), environment, Duration::from_millis(first)).unwrap();
-        runner.again = Some(Duration::from_millis(again));
+        runner.again = Some(Instant::now() + Duration::from_millis(again));
         runner
     }
 
@@ -210,13 +218,14 @@ mod tests {
     fn a_probe_that_ran_out_of_time_is_asked_again_and_a_failing_one_is_not() {
         let root = tempfile::tempdir().unwrap();
         let slow_once = "echo . >> asked; [ -e seen ] && echo late && exit 0; : > seen; sleep 30";
-        let answer = asking(root.path(), 500, 20_000).run(&shell(slow_once), true);
+        let answer = asking(root.path(), 3_000, 60_000).run(&shell(slow_once), true);
         assert_eq!(answer.unwrap(), "late");
         std::fs::remove_file(root.path().join("asked")).unwrap();
         let failing = shell("echo . >> asked; exit 1");
-        assert!(asking(root.path(), 20_000, 20_000)
+        let error = asking(root.path(), 60_000, 60_000)
             .run(&failing, true)
-            .is_err());
+            .unwrap_err();
+        assert!(exited_unsuccessfully(error.as_ref()), "{error}");
         let asked = std::fs::read_to_string(root.path().join("asked")).unwrap();
         assert_eq!(asked.lines().count(), 1);
     }
@@ -224,8 +233,12 @@ mod tests {
     #[test]
     fn after_the_shared_time_is_used_up_a_later_probe_still_answers() {
         let root = tempfile::tempdir().unwrap();
-        let runner = asking(root.path(), 1, 20_000);
-        thread::sleep(Duration::from_millis(10));
+        let runner = asking(root.path(), 0, 60_000);
         assert_eq!(runner.run(&shell("echo here"), true).unwrap(), "here");
+        // The second deadline is shared too: once it is over, nothing is asked any more.
+        let error = asking(root.path(), 0, 0)
+            .run(&shell("echo here"), true)
+            .unwrap_err();
+        assert!(!exited_unsuccessfully(error.as_ref()), "{error}");
     }
 }
