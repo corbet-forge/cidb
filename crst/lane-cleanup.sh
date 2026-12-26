@@ -27,7 +27,10 @@ for lane in "$S"/*/; do
     if [ -n "$(for t in "${tg[@]}"; do find "$t" -maxdepth 2 -mmin -"$MIN" -print -quit 2>/dev/null; done)" ]; then echo "skip $n: target active within ${HOURS}h"; continue; fi
     if systemctl --user list-units --state=active --no-legend "cmty-run-$n*" "cmty-land-$n*" 2>/dev/null | grep -q .; then echo "skip $n: run/land unit active"; continue; fi
     ok=1
+    # a find that fails is not "no checkouts"
+    checkouts=$(find "$lane" -maxdepth 3 -name .git -not -path '*/target*' 2>/dev/null) || { echo "skip $n: its checkouts cannot be listed"; continue; }
     while IFS= read -r g; do
+        [ -n "$g" ] || continue
         r=$(dirname "$g")
         git -C "$r" rev-parse -q --verify origin/main >/dev/null 2>&1 || { echo "skip $n: $(basename "$r") has no origin/main"; ok=0; break; }
         # HEAD (the checked-out branch or detached commit) must be contained in origin/main
@@ -36,7 +39,7 @@ for lane in "$S"/*/; do
         if [ -n "$ahead" ]; then
             echo "skip $n: $(basename "$r") has unmerged work"; ok=0; break
         fi
-    done < <(find "$lane" -maxdepth 3 -name .git -not -path '*/target*' 2>/dev/null)
+    done <<< "$checkouts"
     [ $ok = 1 ] || continue
     for t in "${tg[@]}"; do
         b=$(du -sb "$t" 2>/dev/null | cut -f1); total=$((total + ${b:-0}))
