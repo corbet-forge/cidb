@@ -33,19 +33,27 @@ pub(super) fn share_artifacts(root: &Path, shared: &Path) -> Result<()> {
         let source = shared.join("moon").join(name);
         fs::create_dir_all(&source)?;
         let target = root.join(".moon/cache").join(name);
-        if fs::symlink_metadata(&target).is_ok() {
-            if target.canonicalize()? != source.canonicalize()? {
+        if let Ok(found) = fs::symlink_metadata(&target) {
+            // A link that leads elsewhere, or nowhere, is derived state of this checkout (a repository's own script made
+            // it) and is replaced; removing a link touches nothing it leads to. A real directory is somebody's data.
+            if found.is_symlink() {
+                if target.canonicalize().ok() == Some(source.canonicalize()?) {
+                    continue;
+                }
+                fs::remove_file(&target)?;
+            } else if target.canonicalize()? == source.canonicalize()? {
+                continue;
+            } else {
                 // Nothing has started: the caller degrades to an uncached check.
                 return Err(crate::content_key::refusal(
                     "Moon artifact cache belongs to a different coordinator",
                 ));
             }
-        } else {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(source, target)?;
-            #[cfg(not(unix))]
-            return Err(failure("Shared result caching requires Unix"));
         }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source, target)?;
+        #[cfg(not(unix))]
+        return Err(failure("Shared result caching requires Unix"));
     }
     Ok(())
 }
@@ -407,16 +415,49 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     #[test]
-    fn foreign_moon_cache_is_a_typed_refusal_not_a_hard_failure() {
+    fn a_foreign_link_to_a_moon_cache_is_replaced_and_what_it_led_to_stays() {
         let root = tempfile::tempdir().unwrap();
         let shared = tempfile::tempdir().unwrap();
         let foreign = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".moon/cache")).unwrap();
-        std::os::unix::fs::symlink(foreign.path(), root.path().join(".moon/cache/hashes")).unwrap();
+        fs::write(foreign.path().join("kept"), "x").unwrap();
+        let cache = root.path().join(".moon/cache");
+        fs::create_dir_all(&cache).unwrap();
+        // one that leads to another state, one that leads nowhere
+        std::os::unix::fs::symlink(foreign.path(), cache.join("hashes")).unwrap();
+        std::os::unix::fs::symlink(foreign.path().join("gone"), cache.join("outputs")).unwrap();
+        share_artifacts(root.path(), shared.path()).unwrap();
+        for name in ["hashes", "outputs"] {
+            assert_eq!(
+                cache.join(name).canonicalize().unwrap(),
+                shared
+                    .path()
+                    .join("moon")
+                    .join(name)
+                    .canonicalize()
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(foreign.path().join("kept")).unwrap(),
+            "x"
+        );
+        // our own links are left as they are
+        share_artifacts(root.path(), shared.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_moon_cache_directory_is_a_typed_refusal_and_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let real = root.path().join(".moon/cache/hashes");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("kept"), "x").unwrap();
         let error = share_artifacts(root.path(), shared.path()).unwrap_err();
         assert!(error
             .downcast_ref::<crate::content_key::LedgerRefusal>()
             .is_some());
+        assert_eq!(fs::read_to_string(real.join("kept")).unwrap(), "x");
     }
 
     #[test]

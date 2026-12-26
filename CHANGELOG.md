@@ -1,5 +1,8 @@
 # Unreleased
 
+- A checkout whose `.moon/cache/hashes` or `outputs` is a link to another place (a repository script that linked its own
+  state) no longer leaves every check uncached: the link is replaced by the result cache's own. A real directory there is
+  still refused.
 - `mac-cross` (build, lipo and ad-hoc sign macOS artifacts of a Rust repository on Linux) comes into this repository from the
   deployer's package of the same name and is a release file: `mac-cross-v<version>.tar.gz`.
 - A version probe before a cached run that runs out of time (30 seconds for all of them together) is asked once more, with
