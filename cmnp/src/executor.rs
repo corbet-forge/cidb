@@ -481,7 +481,11 @@ fn cache_bypass_reason(
         request.environment.clone(),
         Duration::from_secs(30),
     ) {
-        Ok(runner) => runner,
+        // Every command of this runner only asks; see `Runner::again`.
+        Ok(mut runner) => {
+            runner.again = Some(Duration::from_secs(120));
+            runner
+        }
         Err(error) => return Some(format!("cache preflight unavailable: {error}")),
     };
     if check.kind == "nix" {

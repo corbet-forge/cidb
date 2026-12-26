@@ -1,3 +1,8 @@
+# Unreleased
+
+- A version probe before a cached run that runs out of time (30 seconds for all of them together) is asked once more with
+  120 seconds of its own, instead of the check losing its result cache on a loaded machine.
+
 # ccmp 0.1.1
 
 - A cached check now sees `CI_RETAINED_ROOT` and `WASM_BINDGEN_TEST_TIMEOUT`; neither is part of a result key. A

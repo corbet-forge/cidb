@@ -19,6 +19,10 @@ pub struct Runner {
     pub root: PathBuf,
     pub environment: Environment,
     pub(crate) deadline: Instant,
+    /// For a runner whose captured commands only ask (versions, paths): one that ran out of time is asked once more, with
+    /// this much time of its own. A loaded machine then answers late instead of losing the check's cached result. An
+    /// answer is never remembered from here, and a command that fails is not asked again.
+    pub(crate) again: Option<Duration>,
 }
 
 struct OwnedChild(Box<dyn ChildWrapper>);
@@ -37,6 +41,7 @@ impl Runner {
             root,
             environment,
             deadline,
+            again: None,
         })
     }
 
@@ -45,6 +50,22 @@ impl Runner {
     }
 
     pub fn run(&self, argv: &[String], capture: bool) -> Result<String> {
+        let answer = self.run_once(argv, capture);
+        let Some(again) = self.again else {
+            return answer;
+        };
+        if answer.is_ok()
+            || !capture
+            || INTERRUPTED.load(Ordering::SeqCst)
+            || Instant::now() < self.deadline
+        {
+            return answer;
+        }
+        self.command_event(json!({"event":"probe-again", "executable":argv.first().and_then(|a| Path::new(a).file_name()).map(|s| s.to_string_lossy()), "seconds":again.as_secs()}));
+        Self::new(self.root.clone(), self.environment.clone(), again)?.run_once(argv, capture)
+    }
+
+    fn run_once(&self, argv: &[String], capture: bool) -> Result<String> {
         validate_command(argv)?;
         if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
             return Err(failure("Command interrupted or total deadline exceeded"));
@@ -166,5 +187,45 @@ impl Runner {
             return Ok(bytes);
         }
         Ok(Vec::new())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Vec<String> {
+        vec!["sh".into(), "-c".into(), script.into()]
+    }
+
+    fn asking(root: &Path, first: u64, again: u64) -> Runner {
+        let environment = std::env::vars_os().collect();
+        let mut runner =
+            Runner::new(root.into(), environment, Duration::from_millis(first)).unwrap();
+        runner.again = Some(Duration::from_millis(again));
+        runner
+    }
+
+    #[test]
+    fn a_probe_that_ran_out_of_time_is_asked_again_and_a_failing_one_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let slow_once = "echo . >> asked; [ -e seen ] && echo late && exit 0; : > seen; sleep 30";
+        let answer = asking(root.path(), 500, 20_000).run(&shell(slow_once), true);
+        assert_eq!(answer.unwrap(), "late");
+        std::fs::remove_file(root.path().join("asked")).unwrap();
+        let failing = shell("echo . >> asked; exit 1");
+        assert!(asking(root.path(), 20_000, 20_000)
+            .run(&failing, true)
+            .is_err());
+        let asked = std::fs::read_to_string(root.path().join("asked")).unwrap();
+        assert_eq!(asked.lines().count(), 1);
+    }
+
+    #[test]
+    fn after_the_shared_time_is_used_up_a_later_probe_still_answers() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = asking(root.path(), 1, 20_000);
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(runner.run(&shell("echo here"), true).unwrap(), "here");
     }
 }
