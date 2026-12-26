@@ -54,5 +54,5 @@ env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
 for pair in "wild-cc:wild-cc-v$CIDR_RELEASE_VERSION" "test-wild-cc.sh:test-wild-cc-v$CIDR_RELEASE_VERSION.sh"; do
   install -m 0755 "$work/wild-cc/${pair%%:*}" "$CIDR_RELEASE_DIR/${pair#*:}"
 done
-# mac-cross, from the same tree. Fixed order, owner and time, so the same commit gives the same archive.
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$work" -cf - mac-cross | gzip -n > "$CIDR_RELEASE_DIR/mac-cross-v$CIDR_RELEASE_VERSION.tar.gz"
+# mac-cross, from the same tree.
+bash "$root/.ci/pack-mac-cross.sh" "$work" "$CIDR_RELEASE_DIR/mac-cross-v$CIDR_RELEASE_VERSION.tar.gz"

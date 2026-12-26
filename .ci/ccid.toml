@@ -16,7 +16,7 @@ workspace = true
 
 [checks.wild-cc]
 kind = "commands"
-commands = [["bash", "wild-cc/wild-cc.test.sh"]]
+commands = [["bash", "wild-cc/wild-cc.test.sh"], ["bash", ".ci/pack-mac-cross.test.sh"]]
 
 # wild-cc with real links (rustc, cc, Wild, mold, rust-lld); strace counts the linker's threads. A missing program or a
 # skipped step fails the case. The linkers come from [runtime], the C compiler and rustc from the runner.
