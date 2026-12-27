@@ -174,6 +174,17 @@ fn leaves(root: &Path, path: &Path, result: &mut BTreeMap<String, Leaf>) -> Resu
     Ok(())
 }
 
+/// Whether `path` is a task file ccid wrote itself: a run inside the tree (a check that runs ccid on a folder
+/// below the root) leaves one there, and it is no source. A `moon.yml` of anyone else stays an input, and so does one
+/// git tracks, whatever it begins with: a committed one is read by whatever reads the tree.
+fn generated_tasks(root: &Path, path: &str, tracked: &BTreeSet<String>) -> bool {
+    path.ends_with("/moon.yml")
+        && !tracked.contains(path)
+        && fs::symlink_metadata(root.join(path)).is_ok_and(|entry| entry.is_file())
+        && fs::read_to_string(root.join(path))
+            .is_ok_and(|text| text.starts_with(crate::executor::MARKER))
+}
+
 /// Git supplies glob semantics; no hand-written glob implementation. An archive
 /// receives a temporary metadata directory, never an invented source commit.
 pub fn source_digest(root: &Path, check: &Check, env: &Environment) -> Result<String> {
@@ -206,6 +217,20 @@ pub fn source_digest(root: &Path, check: &Check, env: &Environment) -> Result<St
             ));
         }
     }
+    // What git tracks of the task files. An archive tracks nothing it could be asked about, so none is left out there.
+    let tracked_tasks: Option<BTreeSet<String>> = if root.join(".git").exists() {
+        let mut ask = git.clone();
+        ask.extend(["ls-files", "--cached", "-z", "--", ":(glob)**/moon.yml"].map(str::to_owned));
+        Some(
+            runner
+                .run_raw(&ask)?
+                .split('\0')
+                .map(str::to_owned)
+                .collect(),
+        )
+    } else {
+        None
+    };
     let mut command = git;
     command.extend([
         "ls-files".into(),
@@ -336,6 +361,9 @@ pub fn source_digest(root: &Path, check: &Check, env: &Environment) -> Result<St
             .split('/')
             .any(|p| matches!(p, ".git" | ".moon" | ".ccid" | "target" | "node_modules"))
             || path == "moon.yml"
+            || tracked_tasks
+                .as_ref()
+                .is_some_and(|tracked| generated_tasks(root, &path, tracked))
         {
             continue;
         }
@@ -1357,6 +1385,69 @@ mod tests {
         assert_eq!(before, source_digest(b.path(), &check, &env).unwrap());
         fs::write(b.path().join("Cargo.lock"), "version = 4\n# changed\n").unwrap();
         assert_ne!(before, source_digest(b.path(), &check, &env).unwrap());
+    }
+
+    #[test]
+    fn a_task_file_of_ccid_below_the_root_is_no_source_and_another_one_is() {
+        let root = tempfile::tempdir().unwrap();
+        tree(root.path());
+        let check = Check {
+            kind: "cargo".into(),
+            ..Check::default()
+        };
+        let env = std::env::vars_os().collect();
+        // A checkout: in a tree without git nothing is left out.
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(root.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let before = source_digest(root.path(), &check, &env).unwrap();
+        let nested = root.path().join("sub");
+        fs::create_dir(&nested).unwrap();
+        fs::write(
+            nested.join("moon.yml"),
+            format!("{}\n{{}}\n", crate::executor::MARKER),
+        )
+        .unwrap();
+        assert_eq!(before, source_digest(root.path(), &check, &env).unwrap());
+        fs::write(nested.join("moon.yml"), "tasks: {}\n").unwrap();
+        assert_ne!(before, source_digest(root.path(), &check, &env).unwrap());
+    }
+
+    #[test]
+    fn a_committed_task_file_is_a_source_even_with_ccids_first_line() {
+        let root = tempfile::tempdir().unwrap();
+        tree(root.path());
+        let check = Check {
+            kind: "cargo".into(),
+            ..Check::default()
+        };
+        let env = std::env::vars_os().collect();
+        let file = root.path().join("sub/moon.yml");
+        fs::create_dir(root.path().join("sub")).unwrap();
+        fs::write(&file, format!("{}\n{{}}\n", crate::executor::MARKER)).unwrap();
+        let git = |arguments: &[&str]| {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(done.success(), "{arguments:?}");
+        };
+        if !root.path().join(".git").exists() {
+            git(&["init", "--quiet"]);
+        }
+        git(&["add", "sub/moon.yml"]);
+        let before = source_digest(root.path(), &check, &env).unwrap();
+        fs::write(
+            &file,
+            format!("{}\n{{edited: true}}\n", crate::executor::MARKER),
+        )
+        .unwrap();
+        assert_ne!(before, source_digest(root.path(), &check, &env).unwrap());
     }
 
     #[test]
