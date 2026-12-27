@@ -8,7 +8,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, ffi::OsString, fs, io, path::Path, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
 
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -37,6 +43,27 @@ fn validate_command(argv: &[String]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Environment variable naming the per-run state folder (receipts, cache metrics, workspace lock).
+/// Excluded from cache keys by the `CCID_` prefix in `inputs.rs`.
+pub const STATE_DIR_ENV: &str = "CCID_STATE_DIR";
+
+/// Directory for per-run state (receipts, cache metrics, executor lock).
+/// Defaults to `<root>/.ccid` when `CCID_STATE_DIR` is unset or empty so machines and scripts
+/// expecting the old in-tree folder keep working unchanged.
+pub fn state_dir(root: &Path, environment: &Environment) -> PathBuf {
+    match value(environment, STATE_DIR_ENV) {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        }
+        None => root.join(".ccid"),
+    }
 }
 
 fn value(environment: &Environment, name: &str) -> Option<String> {

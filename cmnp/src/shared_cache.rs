@@ -7,14 +7,16 @@ use std::{
     thread,
 };
 
-fn workspace_lock(root: &Path, deadline: Instant) -> Result<File> {
-    fs::create_dir_all(root.join(".ccid"))?;
+// When `CCID_STATE_DIR` is unset, `state` is `root/.ccid` as before; when out-of-tree, the lock
+// lives beside the other state so the checkout stays clean.
+fn workspace_lock(state: &Path, deadline: Instant) -> Result<File> {
+    fs::create_dir_all(state)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".ccid/executor.lock"))?;
+        .open(state.join("executor.lock"))?;
     loop {
         if crate::INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= deadline {
             return Err(failure("Workspace cache lock timed out or interrupted"));
@@ -183,6 +185,65 @@ fn key_parts(name: &str, key: &str, inputs: &content_key::ContentKeyInputs) -> s
         "tool_digests":inputs.tool_digests,"platform":inputs.platform_abi,"env":env})
 }
 
+/// Removes only the checkout files cmnp created during an out-of-tree `CCID_STATE_DIR` moon run.
+/// Moon archives and hydrates workspace-relative outputs (`.ccid/results/<name>.jsonl`) and reads
+/// `.moon/` + `moon.yml` in `root`, so those paths exist during `moon run` and are cleaned on drop.
+struct CheckoutCleanup {
+    root: PathBuf,
+    shared: PathBuf,
+    moon_cache_existed: bool,
+    receipts: Vec<PathBuf>,
+}
+
+impl Drop for CheckoutCleanup {
+    fn drop(&mut self) {
+        for receipt in &self.receipts {
+            if let Err(error) = fs::remove_file(receipt) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("cmnp: cannot remove {}: {error}", receipt.display());
+                }
+            }
+        }
+        // Empty-dir removal only: any pre-existing file in the old `.ccid/` folder stays untouched.
+        let _ = fs::remove_dir(self.root.join(RESULTS));
+        let _ = fs::remove_dir(self.root.join(".ccid"));
+        for generated in ["moon.yml", ".moon/workspace.yml"] {
+            let path = self.root.join(generated);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && fs::read_to_string(&path).is_ok_and(|text| text.starts_with(MARKER))
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        for name in ["hashes", "outputs"] {
+            let target = self.root.join(".moon/cache").join(name);
+            let source = self.shared.join("moon").join(name);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.is_symlink() {
+                    if let (Ok(actual), Ok(expected)) =
+                        (target.canonicalize(), source.canonicalize())
+                    {
+                        if actual == expected {
+                            let _ = fs::remove_file(&target);
+                        }
+                    }
+                }
+            }
+        }
+        let moon_cache = self.root.join(".moon/cache");
+        if !self.moon_cache_existed {
+            let _ = fs::remove_dir_all(&moon_cache);
+        } else {
+            let _ = fs::remove_file(moon_cache.join("runReport.json"));
+            let _ = fs::remove_dir(&moon_cache);
+        }
+        let _ = fs::remove_dir(self.root.join(".moon"));
+    }
+}
+
 pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()> {
     if request.force {
         return Err(failure(
@@ -197,11 +258,19 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
         .checked_add(Duration::from_secs(timeout))
         .ok_or_else(|| failure("Cache deadline overflow"))?;
     let root = request.repo.canonicalize()?;
+    let state = crate::state_dir(&root, &request.environment);
+    let out_of_tree = state != root.join(".ccid");
     let shared = content_key::validate_root(Path::new(
         &value(&request.environment, "CCID_RESULT_CACHE")
             .ok_or_else(|| failure("Shared caching requires provisioned CCID_RESULT_CACHE"))?,
     ))?;
-    let _workspace = workspace_lock(&root, deadline)?;
+    let _workspace = workspace_lock(&state, deadline)?;
+    let mut cleanup = out_of_tree.then(|| CheckoutCleanup {
+        root: root.clone(),
+        shared: shared.clone(),
+        moon_cache_existed: root.join(".moon/cache").exists(),
+        receipts: Vec::new(),
+    });
     let probe = Runner::new(
         root.clone(),
         request.environment.clone(),
@@ -288,6 +357,9 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
             ),
         )?;
         fs::create_dir_all(root.join(RESULTS))?;
+        if let Some(cleanup) = &mut cleanup {
+            cleanup.receipts.push(root.join(&receipt));
+        }
         for generated in [root.join(&receipt), root.join(".moon/cache/runReport.json")] {
             if generated.is_file() {
                 fs::remove_file(generated)?;
@@ -298,7 +370,7 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
         if prior.is_none() {
             guard.begin_compute()?;
         }
-        let timer = tempfile::NamedTempFile::new_in(root.join(".ccid"))?;
+        let timer = tempfile::NamedTempFile::new_in(&state)?;
         let mut command = vec![
             "moon".into(),
             "run".into(),
@@ -323,6 +395,15 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
             deadline.saturating_duration_since(Instant::now()),
         )?
         .run(&command, false);
+        if out_of_tree && root.join(&receipt).is_file() {
+            let results = state.join("results");
+            fs::create_dir_all(&results)?;
+            // Read+write instead of `fs::copy` so no block-sharing clone is attempted (clippy.toml).
+            fs::write(
+                results.join(format!("{name}.jsonl")),
+                fs::read(root.join(&receipt))?,
+            )?;
+        }
         let cpu: Option<serde_json::Value> = if timed.is_some() {
             fs::read(timer.path())
                 .ok()
@@ -389,7 +470,7 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
     let hits = measurements.iter().filter(|r| r["computed"] == 0).count();
     let summary = json!({"event":"cache-run","checks":measurements,"result":{"hits":hits,"requests":request.selected.len(),"hit_rate":hits as f64 / request.selected.len().max(1) as f64},"compile":null,"nix_eval":null,"fetch":null,"seconds":started.elapsed().as_secs_f64()});
     fs::write(
-        root.join(".ccid/cache-metrics.json"),
+        state.join("cache-metrics.json"),
         serde_json::to_vec_pretty(&summary)?,
     )?;
     event(summary);
