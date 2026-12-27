@@ -1,5 +1,6 @@
 # Unreleased
 
+- An empty or `uninitialized` `/etc/machine-id` counts as none: nothing about a tool set is remembered there.
 - What `nix-store` says about the store paths of a tool set is remembered below the result cache (`toolsets/`), per
   machine: a run that finds it asks nothing. The keys are the same; an answer that cannot be read or trusted is asked anew.
 - A task is told where a stored coverage measurement is (`CCID_COVERAGE_STORE`, `CCID_COVERAGE_SOURCES`), never keyed.

@@ -15,6 +15,7 @@ use std::{
 
 const FORMAT: u32 = 1;
 const DIRECTORY: &str = "toolsets";
+const MACHINE_ID: &str = "/etc/machine-id";
 /// No answer of a toolchain comes near this; a larger file is not one of ours.
 const LARGEST: u64 = 4 << 20;
 
@@ -29,7 +30,15 @@ struct Answer {
 
 /// The sorted hash lines of the closure of `roots`.
 pub(crate) fn closure_hashes(roots: &BTreeSet<String>, runner: &Runner) -> Result<Vec<String>> {
-    let kept = place(roots, runner);
+    closure_hashes_on(machine_id(Path::new(MACHINE_ID)), roots, runner)
+}
+
+fn closure_hashes_on(
+    machine: Option<String>,
+    roots: &BTreeSet<String>,
+    runner: &Runner,
+) -> Result<Vec<String>> {
+    let kept = machine.and_then(|machine| place(&machine, roots, runner));
     if let Some((store, file)) = &kept {
         if let Some(lines) = read(store, file, roots) {
             return Ok(lines);
@@ -78,15 +87,22 @@ fn hex_of(value: &impl Serialize) -> Option<String> {
     Some(hex::encode(Sha256::digest(serde_json::to_vec(value).ok()?)))
 }
 
+/// The id of this machine, or `None` where it has none: no file, an empty one (an image not yet booted) or the word
+/// `uninitialized` (systemd before the first boot) would be the same "machine" for all that share a result cache.
+fn machine_id(file: &Path) -> Option<String> {
+    let id = fs::read_to_string(file).ok()?;
+    let id = id.trim();
+    (!id.is_empty() && id != "uninitialized").then(|| id.to_owned())
+}
+
 /// The result cache and the file for `roots`, or `None` when nothing is remembered. The machine is part of the name: two
 /// machines that share a result cache have stores of their own, and a path built on each may hold other bytes.
-fn place(roots: &BTreeSet<String>, runner: &Runner) -> Option<(PathBuf, PathBuf)> {
+fn place(machine: &str, roots: &BTreeSet<String>, runner: &Runner) -> Option<(PathBuf, PathBuf)> {
     let store = PathBuf::from(value(&runner.environment, "CCID_RESULT_CACHE")?);
     if !store.is_absolute() || !roots.iter().all(|root| store_entry(root)) {
         return None;
     }
-    let machine = fs::read_to_string("/etc/machine-id").ok()?;
-    let name = hex_of(&(FORMAT, machine.trim(), roots))?;
+    let name = hex_of(&(FORMAT, machine, roots))?;
     let file = store.join(DIRECTORY).join(format!("{name}.v{FORMAT}.json"));
     Some((store, file))
 }
@@ -199,20 +215,45 @@ mod tests {
         file
     }
 
+    /// Whatever the machine the tests run on says about itself, or if it says nothing.
+    fn on_a_machine(roots: &BTreeSet<String>, runner: &Runner) -> Result<Vec<String>> {
+        closure_hashes_on(Some("a-machine".to_owned()), roots, runner)
+    }
+
     #[test]
-    fn a_remembered_answer_is_the_asked_one_and_nix_store_is_not_asked_again() {
-        // Without a machine id nothing is remembered, and there is nothing to see.
-        assert!(Path::new("/etc/machine-id").is_file());
+    fn a_machine_without_an_id_remembers_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("machine-id");
+        assert_eq!(machine_id(&file), None);
+        for none in ["", "\n", "uninitialized\n"] {
+            fs::write(&file, none).unwrap();
+            assert_eq!(machine_id(&file), None, "{none:?}");
+        }
+        fs::write(&file, "abc\n").unwrap();
+        assert_eq!(machine_id(&file).as_deref(), Some("abc"));
         let tools = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
         let roots = BTreeSet::from([ROOT.to_owned()]);
-        let plain = closure_hashes(&roots, &runner(tools.path(), None)).unwrap();
+        let kept = runner(tools.path(), Some(store.path()));
+        for _ in 0..2 {
+            closure_hashes_on(None, &roots, &kept).unwrap();
+        }
+        assert_eq!(asked(tools.path()), 4);
+        assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_remembered_answer_is_the_asked_one_and_nix_store_is_not_asked_again() {
+        let tools = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let roots = BTreeSet::from([ROOT.to_owned()]);
+        let plain = on_a_machine(&roots, &runner(tools.path(), None)).unwrap();
         assert_eq!(plain, ["sha256:a", "sha256:b"]);
         assert_eq!(asked(tools.path()), 2);
         let kept = runner(tools.path(), Some(store.path()));
-        assert_eq!(closure_hashes(&roots, &kept).unwrap(), plain);
+        assert_eq!(on_a_machine(&roots, &kept).unwrap(), plain);
         assert_eq!(asked(tools.path()), 4);
-        assert_eq!(closure_hashes(&roots, &kept).unwrap(), plain);
+        assert_eq!(on_a_machine(&roots, &kept).unwrap(), plain);
         assert_eq!(asked(tools.path()), 4);
     }
 
@@ -222,29 +263,29 @@ mod tests {
         let store = tempfile::tempdir().unwrap();
         let roots = BTreeSet::from([ROOT.to_owned()]);
         let kept = runner(tools.path(), Some(store.path()));
-        let plain = closure_hashes(&roots, &kept).unwrap();
+        let plain = on_a_machine(&roots, &kept).unwrap();
         let file = only_file(store.path());
         let good = fs::read_to_string(&file).unwrap();
         for bad in ["", "{", &good.replace("sha256:a", "sha256:c")] {
             let before = asked(tools.path());
             fs::write(&file, bad).unwrap();
-            assert_eq!(closure_hashes(&roots, &kept).unwrap(), plain);
+            assert_eq!(on_a_machine(&roots, &kept).unwrap(), plain);
             assert_eq!(asked(tools.path()), before + 2);
         }
         // Writable by everyone: not ours to believe.
         fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
         let before = asked(tools.path());
-        assert_eq!(closure_hashes(&roots, &kept).unwrap(), plain);
+        assert_eq!(on_a_machine(&roots, &kept).unwrap(), plain);
         assert_eq!(asked(tools.path()), before + 2);
         // A link to a good answer is not an answer.
         let elsewhere = store.path().join("elsewhere");
         fs::rename(&file, &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
-        assert_eq!(closure_hashes(&roots, &kept).unwrap(), plain);
+        assert_eq!(on_a_machine(&roots, &kept).unwrap(), plain);
         assert_eq!(asked(tools.path()), before + 4);
         // No result cache to write into: still answered.
         let gone = runner(tools.path(), Some(&store.path().join("missing/deeper")));
-        assert_eq!(closure_hashes(&roots, &gone).unwrap(), plain);
+        assert_eq!(on_a_machine(&roots, &gone).unwrap(), plain);
     }
 
     #[test]
