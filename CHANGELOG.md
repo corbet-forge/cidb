@@ -1,5 +1,6 @@
 # Unreleased
 
+- A task is told where a stored coverage measurement is (`CCID_COVERAGE_STORE`, `CCID_COVERAGE_SOURCES`), never keyed.
 - A checkout whose `.moon/cache/hashes` or `outputs` is a link to another place (a repository script that linked its own
   state) no longer leaves every check uncached: the link is replaced by the result cache's own. A real directory there is
   still refused.

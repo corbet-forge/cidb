@@ -821,6 +821,10 @@ const PLUMBING: &[&str] = &[
     // declared environment of the check) and the task verifies the files against it, so the location is forwarded and
     // never keyed.
     "CCID_RESOLVED_LOCKS",
+    // Where a coverage run finds a stored measurement and the digest of what it must have been made from (`ccid cached` sets
+    // both). The measurement is of those sources, tools and environment or it is not used: forwarded, never keyed.
+    "CCID_COVERAGE_STORE",
+    "CCID_COVERAGE_SOURCES",
     // The machine's heavy-eval lock file (`HEAVY_LOCK`, else the CI runner slot's own pool file `CCID_HEAVY_LOCK`). A tool a check runs takes the same lock the
     // caller would, so the name is forwarded; it names a machine and a slot, not the check, so it is never keyed (a per-slot value would otherwise give every slot its own cache key).
     "CCID_HEAVY_LOCK",
@@ -2063,5 +2067,25 @@ mod tests {
             Some("/a/b")
         );
         assert!(dropped_names(&check, &env).is_empty());
+    }
+
+    #[test]
+    fn the_coverage_measurement_names_reach_a_task_and_never_its_key() {
+        let check = Check {
+            kind: "commands".into(),
+            ..Default::default()
+        };
+        let env: Environment = [
+            ("CCID_COVERAGE_STORE", "/store/measurements"),
+            ("CCID_COVERAGE_SOURCES", "0123"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()))
+        .into();
+        let forwarded = execution_environment(&check, &env);
+        let keyed = semantic_environment(&check, &env);
+        for name in ["CCID_COVERAGE_STORE", "CCID_COVERAGE_SOURCES"] {
+            assert!(forwarded.contains_key(std::ffi::OsStr::new(name)), "{name}");
+            assert!(!keyed.contains_key(name), "{name}");
+        }
     }
 }
