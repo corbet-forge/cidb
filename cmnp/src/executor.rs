@@ -158,6 +158,13 @@ pub fn execute(request: &Request) -> Result<()> {
     if request.plan {
         return Ok(());
     }
+    // Remove stale metrics and receipts for selected checks so a failed or skipped step cannot leave
+    // evidence from an earlier run in the state folder.
+    let initial_state = crate::state_dir(&request.repo, &request.environment);
+    crate::remove_if_exists(&initial_state.join("cache-metrics.json"))?;
+    for name in &request.selected {
+        crate::remove_if_exists(&initial_state.join("results").join(format!("{name}.jsonl")))?;
+    }
     let timeout = value(&request.environment, "CI_TIMEOUT")
         .and_then(|s| s.parse().ok())
         .unwrap_or(2700);
@@ -1259,10 +1266,12 @@ mod tests {
         let mut req = base_request(dir.path(), tools.path(), tool, store.path());
         req.environment
             .insert(crate::STATE_DIR_ENV.into(), state.path().into());
+        let scoped = crate::state_dir(dir.path(), &req.environment);
+        assert!(scoped.starts_with(state.path()) && scoped != state.path());
         execute(&req).unwrap();
         assert_eq!(status(dir.path()), "");
-        assert!(state.path().join("cache-metrics.json").is_file());
-        let receipt = fs::read_to_string(state.path().join("results/t.jsonl")).unwrap();
+        assert!(scoped.join("cache-metrics.json").is_file());
+        let receipt = fs::read_to_string(scoped.join("results/t.jsonl")).unwrap();
         assert!(receipt.contains("check-success"), "{receipt}");
         assert!(!dir.path().join(".ccid").exists());
 
@@ -1316,12 +1325,14 @@ printf '{"context":{"targetStates":{"%s":{"hash":"%s"}}},"actions":[{"node":{"ac
         let mut req = base_request(dir.path(), tools.path(), tool, store.path());
         req.environment
             .insert(crate::STATE_DIR_ENV.into(), state.path().into());
+        let scoped = crate::state_dir(dir.path(), &req.environment);
+        assert!(scoped.starts_with(state.path()) && scoped != state.path());
         // Run twice: first computes, second hydrates from moon cache.
         for _ in 0..2 {
             execute(&req).unwrap();
             assert_eq!(status(dir.path()), "");
-            assert!(state.path().join("cache-metrics.json").is_file());
-            let receipt = fs::read_to_string(state.path().join("results/t.jsonl")).unwrap();
+            assert!(scoped.join("cache-metrics.json").is_file());
+            let receipt = fs::read_to_string(scoped.join("results/t.jsonl")).unwrap();
             assert!(receipt.contains("check-success"), "{receipt}");
             assert!(!dir.path().join(".ccid").exists());
             assert!(!dir.path().join(".moon").exists());
@@ -1349,6 +1360,338 @@ printf '{"context":{"targetStates":{"%s":{"hash":"%s"}}},"actions":[{"node":{"ac
         assert!(dir.path().join(".ccid/cache-metrics.json").is_file());
         assert!(dir.path().join(".ccid/results/t.jsonl").is_file());
         assert!(status(dir.path()).contains(".ccid/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_checkouts_with_same_state_dir_isolate_receipts_and_metrics() {
+        use std::os::unix::fs::PermissionsExt;
+        let make_tools = |tool_body: &str| {
+            let tools = tempfile::tempdir().unwrap();
+            let script = |name: &str, body: &str| {
+                let path = tools.path().join(name);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path.to_string_lossy().into_owned()
+            };
+            script(
+                "moon",
+                "[ \"$1\" = --version ] && echo 'moon 99.0.0' && exit 0; exit 1",
+            );
+            let tool = script("tool", tool_body);
+            (tools, tool)
+        };
+        let make_request =
+            |dir: &Path, tools: &Path, tool: String, store: &Path, shared_state: &Path| {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let paths =
+                    std::iter::once(tools.to_path_buf()).chain(std::env::split_paths(&path));
+                Request {
+                    repo: dir.into(),
+                    project: "p".into(),
+                    manifest_arg: "manifest".into(),
+                    checks: BTreeMap::from([(
+                        "t".into(),
+                        Check {
+                            kind: "commands".into(),
+                            cache_tools: vec![vec!["sh".into(), "-c".into(), "true".into()]],
+                            ..Check::default()
+                        },
+                    )]),
+                    selected: vec!["t".into()],
+                    plan: false,
+                    force: false,
+                    tool,
+                    tool_revision: "r".into(),
+                    environment: Environment::from([
+                        ("PATH".into(), std::env::join_paths(paths).unwrap()),
+                        ("HOME".into(), tools.into()),
+                        ("CCID_RESULT_CACHE".into(), store.into()),
+                        (crate::STATE_DIR_ENV.into(), shared_state.into()),
+                    ]),
+                }
+            };
+
+        let shared_state = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let repo_a = repo();
+        let repo_b = repo();
+        let (tools_a, tool_a) = make_tools(
+            "printf '%s\\n' '{\"event\":\"check-success\",\"check\":\"t\",\"skips\":{\"known\":true,\"skipped\":[\"a_skipped\"]}}' >> \"$CCID_RECEIPT\"",
+        );
+        let (tools_b, tool_b) = make_tools(
+            "printf '%s\\n' '{\"event\":\"check-success\",\"check\":\"t\",\"skips\":{\"known\":true,\"skipped\":[]}}' >> \"$CCID_RECEIPT\"",
+        );
+        let req_a = make_request(
+            repo_a.path(),
+            tools_a.path(),
+            tool_a,
+            store.path(),
+            shared_state.path(),
+        );
+        let req_b = make_request(
+            repo_b.path(),
+            tools_b.path(),
+            tool_b,
+            store.path(),
+            shared_state.path(),
+        );
+        let state_a = crate::state_dir(repo_a.path(), &req_a.environment);
+        let state_b = crate::state_dir(repo_b.path(), &req_b.environment);
+        assert_ne!(state_a, state_b);
+        assert!(state_a.starts_with(shared_state.path()));
+        assert!(state_b.starts_with(shared_state.path()));
+
+        execute(&req_a).unwrap();
+        execute(&req_b).unwrap();
+
+        let receipt_a = fs::read_to_string(state_a.join("results/t.jsonl")).unwrap();
+        let receipt_b = fs::read_to_string(state_b.join("results/t.jsonl")).unwrap();
+        assert!(receipt_a.contains("a_skipped"), "{receipt_a}");
+        assert!(receipt_b.contains("\"skipped\":[]"), "{receipt_b}");
+        assert!(state_a.join("cache-metrics.json").is_file());
+        assert!(state_b.join("cache-metrics.json").is_file());
+        assert!(!repo_a.path().join(".ccid").exists());
+        assert!(!repo_b.path().join(".ccid").exists());
+
+        // Same checkout with different CI_JOB_ID gets its own state folder.
+        let mut env_job_1 = req_a.environment.clone();
+        env_job_1.insert("CI_JOB_ID".into(), "job-1".into());
+        let mut env_job_2 = req_a.environment.clone();
+        env_job_2.insert("CI_JOB_ID".into(), "job-2".into());
+        assert_ne!(
+            crate::state_dir(repo_a.path(), &env_job_1),
+            crate::state_dir(repo_a.path(), &env_job_2)
+        );
+
+        // Symlinked path to the same checkout with the same job env yields the exact same folder.
+        let link_root = tempfile::tempdir().unwrap();
+        let link_a = link_root.path().join("alias");
+        std::os::unix::fs::symlink(repo_a.path(), &link_a).unwrap();
+        assert_eq!(
+            crate::state_dir(&link_a, &env_job_1),
+            crate::state_dir(&repo_a.path().canonicalize().unwrap(), &env_job_1)
+        );
+
+        // Without CCID_STATE_DIR, state stays at exact <root>/.ccid.
+        assert_eq!(
+            crate::state_dir(repo_a.path(), &Environment::new()),
+            repo_a.path().join(".ccid")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_receipt_and_metrics_in_state_dir_do_not_survive_new_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo();
+        fs::write(dir.path().join("src.txt"), "hello\n").unwrap();
+        for args in [
+            vec!["add", "src.txt"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "src",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+        let store = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = tools.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let moon_body = r#"if [ "$1" = --version ]; then echo 'moon 99.0.0'; exit 0; fi
+target="$2"
+id=$(grep -o 'CCID_TOOL_IDENTITY": "[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$')
+store=.moon/cache/outputs/$id
+if [ "$target" = "probe:t" ]; then
+    if [ -f "$store/done" ]; then
+        status=cached
+        cp -R "$store/tree/." .
+    else
+        status=passed
+        sh check || exit 1
+        mkdir -p "$store/tree/.ccid/results"
+        cp probe.out "$store/tree/" && cp .ccid/results/t.jsonl "$store/tree/.ccid/results/" && : > "$store/done"
+    fi
+    printf '{"context":{"targetStates":{"%s":{"hash":"%s"}}},"actions":[{"node":{"action":"run-task","params":{"target":"%s"}},"status":"%s"}]}' "$target" "$id" "$target" "$status" > .moon/cache/runReport.json
+    exit 0
+fi
+exit 1"#;
+        script("moon", moon_body);
+        let tool = script("tool", "exit 0");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(tools.path().to_path_buf()).chain(std::env::split_paths(&path));
+        let req = Request {
+            repo: dir.path().into(),
+            project: "p".into(),
+            manifest_arg: "manifest".into(),
+            checks: BTreeMap::from([(
+                "t".into(),
+                Check {
+                    kind: "commands".into(),
+                    cache_tools: vec![vec!["sh".into(), "-c".into(), "true".into()]],
+                    ..Check::default()
+                },
+            )]),
+            selected: vec!["t".into()],
+            plan: false,
+            force: false,
+            tool,
+            tool_revision: "r".into(),
+            environment: Environment::from([
+                ("PATH".into(), std::env::join_paths(paths).unwrap()),
+                ("HOME".into(), tools.path().into()),
+                ("CCID_RESULT_CACHE".into(), store.path().into()),
+                (crate::STATE_DIR_ENV.into(), state.path().into()),
+            ]),
+        };
+        let scoped = crate::state_dir(dir.path(), &req.environment);
+        fs::create_dir_all(scoped.join("results")).unwrap();
+        fs::write(
+            scoped.join("results/t.jsonl"),
+            "{\"event\":\"check-success\",\"check\":\"t\",\"stale\":true}\n",
+        )
+        .unwrap();
+        fs::write(
+            scoped.join("cache-metrics.json"),
+            "{\"checks\":[{\"check\":\"stale-check\",\"computed\":1}],\"bypassed\":[{\"check\":\"old-bypass\"}]}\n",
+        )
+        .unwrap();
+
+        assert!(execute(&req).is_err());
+        assert!(!scoped.join("results/t.jsonl").exists());
+        assert!(!scoped.join("cache-metrics.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_symlink_or_dotdot_to_in_tree_ccid_keeps_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+        let run_moon = |dir: &Path, state_env: &Path, symlink_scoped: bool| {
+            let store = tempfile::tempdir().unwrap();
+            let tools = tempfile::tempdir().unwrap();
+            let script = |name: &str, body: &str| {
+                let path = tools.path().join(name);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path.to_string_lossy().into_owned()
+            };
+            let moon_body = r#"if [ "$1" = --version ]; then echo 'moon 99.0.0'; exit 0; fi
+target="$2"
+id=$(grep -o 'CCID_TOOL_IDENTITY": "[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$')
+store=.moon/cache/outputs/$id
+if [ -f "$store/done" ]; then
+    status=cached
+    cp -R "$store/tree/." .
+else
+    status=passed
+    mkdir -p .ccid/results "$store/tree/.ccid/results"
+    if [ "$target" = "probe:t" ]; then
+        sh check || exit 1
+        cp probe.out "$store/tree/" && cp .ccid/results/t.jsonl "$store/tree/.ccid/results/" && : > "$store/done"
+    else
+        printf '%s\n' '{"event":"check-success","check":"t"}' > .ccid/results/t.jsonl
+        cp .ccid/results/t.jsonl "$store/tree/.ccid/results/" && : > "$store/done"
+    fi
+fi
+printf '{"context":{"targetStates":{"%s":{"hash":"%s"}}},"actions":[{"node":{"action":"run-task","params":{"target":"%s"}},"status":"%s"}]}' "$target" "$id" "$target" "$status" > .moon/cache/runReport.json"#;
+            script("moon", moon_body);
+            let tool = script("tool", "exit 0");
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths =
+                std::iter::once(tools.path().to_path_buf()).chain(std::env::split_paths(&path));
+            let req = Request {
+                repo: dir.into(),
+                project: "p".into(),
+                manifest_arg: "manifest".into(),
+                checks: BTreeMap::from([(
+                    "t".into(),
+                    Check {
+                        kind: "commands".into(),
+                        cache_tools: vec![vec!["sh".into(), "-c".into(), "true".into()]],
+                        ..Check::default()
+                    },
+                )]),
+                selected: vec!["t".into()],
+                plan: false,
+                force: false,
+                tool,
+                tool_revision: "r".into(),
+                environment: Environment::from([
+                    ("PATH".into(), std::env::join_paths(paths).unwrap()),
+                    ("HOME".into(), tools.path().into()),
+                    ("CCID_RESULT_CACHE".into(), store.path().into()),
+                    (crate::STATE_DIR_ENV.into(), state_env.into()),
+                ]),
+            };
+            let scoped = crate::state_dir(dir, &req.environment);
+            if symlink_scoped {
+                fs::create_dir_all(dir.join(".ccid")).unwrap();
+                fs::create_dir_all(scoped.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(dir.join(".ccid"), &scoped).unwrap();
+            }
+            execute(&req).unwrap();
+            scoped
+        };
+        let setup = || {
+            let dir = repo();
+            fs::write(dir.path().join("src.txt"), "hello\n").unwrap();
+            for args in [
+                vec!["add", "src.txt"],
+                vec![
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "src",
+                ],
+            ] {
+                assert!(std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            dir
+        };
+
+        // (a) Relative `..` path resolving to `<root>/.ccid` keeps its receipt.
+        let dir_a = setup();
+        let dotdot = PathBuf::from("..")
+            .join(dir_a.path().file_name().unwrap())
+            .join(".ccid");
+        let scoped_a = run_moon(dir_a.path(), &dotdot, false);
+        let receipt_a = fs::read_to_string(scoped_a.join("results/t.jsonl")).unwrap();
+        assert!(receipt_a.contains("check-success"), "{receipt_a}");
+
+        // (b) Symlinked scoped state folder pointing at `<root>/.ccid` is treated as in-tree
+        // so `CheckoutCleanup` never deletes its own receipt.
+        let dir_b = setup();
+        let base_b = tempfile::tempdir().unwrap();
+        let scoped_b = run_moon(dir_b.path(), base_b.path(), true);
+        let receipt_b = fs::read_to_string(scoped_b.join("results/t.jsonl")).unwrap();
+        assert!(receipt_b.contains("check-success"), "{receipt_b}");
+        assert!(dir_b.path().join(".ccid/results/t.jsonl").is_file());
     }
 
     #[test]

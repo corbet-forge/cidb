@@ -259,12 +259,19 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
         .ok_or_else(|| failure("Cache deadline overflow"))?;
     let root = request.repo.canonicalize()?;
     let state = crate::state_dir(&root, &request.environment);
-    let out_of_tree = state != root.join(".ccid");
     let shared = content_key::validate_root(Path::new(
         &value(&request.environment, "CCID_RESULT_CACHE")
             .ok_or_else(|| failure("Shared caching requires provisioned CCID_RESULT_CACHE"))?,
     ))?;
     let _workspace = workspace_lock(&state, deadline)?;
+    // Compare canonical paths after `workspace_lock` created `state` so a symlink or `..`
+    // resolving to `<root>/.ccid` is treated as in-tree and cleanup never deletes its own receipt.
+    let in_tree = root
+        .join(".ccid")
+        .canonicalize()
+        .unwrap_or_else(|_| root.join(".ccid"));
+    let out_of_tree = state.canonicalize()? != in_tree;
+    crate::remove_if_exists(&state.join("cache-metrics.json"))?;
     let mut cleanup = out_of_tree.then(|| CheckoutCleanup {
         root: root.clone(),
         shared: shared.clone(),
@@ -360,10 +367,12 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
         if let Some(cleanup) = &mut cleanup {
             cleanup.receipts.push(root.join(&receipt));
         }
+        let state_receipt = state.join("results").join(format!("{name}.jsonl"));
         for generated in [root.join(&receipt), root.join(".moon/cache/runReport.json")] {
-            if generated.is_file() {
-                fs::remove_file(generated)?;
-            }
+            crate::remove_if_exists(&generated)?;
+        }
+        if out_of_tree {
+            crate::remove_if_exists(&state_receipt)?;
         }
         // A native cache transaction may hydrate rather than compute. The
         // ledger records attempts; the native report measures computations.
@@ -399,10 +408,7 @@ pub(super) fn execute(request: &Request, prepared: CachePreflight) -> Result<()>
             let results = state.join("results");
             fs::create_dir_all(&results)?;
             // Read+write instead of `fs::copy` so no block-sharing clone is attempted (clippy.toml).
-            fs::write(
-                results.join(format!("{name}.jsonl")),
-                fs::read(root.join(&receipt))?,
-            )?;
+            fs::write(&state_receipt, fs::read(root.join(&receipt))?)?;
         }
         let cpu: Option<serde_json::Value> = if timed.is_some() {
             fs::read(timer.path())
