@@ -89,19 +89,7 @@ pub fn tool_set_digest(names: &BTreeMap<String, String>, runner: &Runner) -> Res
     }
     let mut parts = vec![serde_json::to_string(&binaries)?];
     if !roots.is_empty() {
-        let mut query = vec!["nix-store".into(), "--query".into(), "--requisites".into()];
-        query.extend(roots);
-        let closure = runner.run(&query, true)?;
-        let paths: BTreeSet<&str> = closure.lines().collect();
-        let mut hashes = vec!["nix-store".into(), "--query".into(), "--hash".into()];
-        hashes.extend(paths.into_iter().map(str::to_owned));
-        let mut values: Vec<String> = runner
-            .run(&hashes, true)?
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        values.sort();
-        parts.extend(values);
+        parts.extend(crate::toolsets::closure_hashes(&roots, runner)?);
     }
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&parts)?)))
 }

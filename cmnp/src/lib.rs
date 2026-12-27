@@ -20,6 +20,7 @@ pub mod inputs;
 pub mod key_lock;
 mod process;
 mod purity;
+mod toolsets;
 
 /// Why a check observes live external state and must not be cached by default.
 /// `ccid cached --plan` reports it without running anything.
